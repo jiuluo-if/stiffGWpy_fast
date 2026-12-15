@@ -2,12 +2,36 @@ import math
 import warnings
 
 import numpy as np
+from scipy.integrate import quad
 
 from stiffgwpy_fast import exact_background, fast_sgwb
 from stiffgwpy_fast.exact_background import H2_vec
 from stiffgwpy_fast.fast_sgwb import SGWB_iter_fast, gen_fast, resolve_config
 from stiffgwpy_fast.global_param import N_10, Neff0, Omega_nh2
 from stiffgwpy_fast.stiff_SGWB import LCDM_SG
+
+
+def test_present_phase_series_matches_integral_and_rejects_outside_disk():
+    widths = np.array([0.005, 0.08, 0.5])
+    terms = np.array([[1., .1, .2, .1]] * 3)
+    gr = np.array([2., 2., 2.])
+    rates = np.array([1., 4., 2., -2.])
+    phase, drift, bound = exact_background._present_phase_taylor(widths, terms, gr, 1., rates)
+    width = widths[0]
+
+    def integrand(t):
+        u = np.sum(terms[0] * np.expm1(rates*width*t)/rates)/gr[0]
+        return 1/np.sqrt(1+u)
+
+    mean = quad(integrand, 0., 1., epsabs=1e-14)[0]
+    assert abs(phase[0]/(width*mean/np.sqrt(gr[0]))-1) <= bound[0]
+    change = np.sum(terms[0]*np.expm1(rates*width)/rates)
+    expected_drift = phase[0]*change/(2*(np.sqrt(gr[0]+change)+np.sqrt(gr[0])))
+    assert abs(drift[0]-expected_drift) < 1e-16
+    width = widths[1]
+    mean = quad(integrand, 0., 1., epsabs=1e-14)[0]
+    assert abs(phase[1]/(width*mean/np.sqrt(gr[1]))-1) <= bound[1]
+    assert phase[2] == 0 and bound[2] == 0
 
 
 def _extreme_reheating_model():

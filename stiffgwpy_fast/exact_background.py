@@ -795,6 +795,59 @@ _PHASE_GAUSS_NODES = 0.5 * (1.0 + _PHASE_GAUSS_NODES)
 _PHASE_GAUSS_WEIGHTS *= 0.5
 
 
+@njit(cache=True)
+def _present_phase_taylor(width, shifted, g_right, today, rates):
+    """Integrate phase and drift on panels inside a convergent analytic disk.
+
+    中文：对 G 的正导数指数和展开 G**(-1/2)，并保留原漂移系数定义。
+    不满足解析圆盘条件的面板返回零，交由原求积路径处理。
+    """
+    phase = np.zeros(len(width))
+    drift = np.zeros(len(width))
+    bound = np.zeros(len(width))
+    g, f = np.empty(33), np.empty(33)
+    for i in range(len(width)):
+        radius, order = 8.0, 18
+        disk = 0.0
+        for j in range(4):
+            disk += shifted[i, j]*math.expm1(abs(rates[j])*width[i]*radius)/abs(rates[j])
+        if not g_right[i] > 0:
+            continue
+        if disk/g_right[i] > 0.5:
+            radius, order, disk = 4.0, 32, 0.0
+            for j in range(4):
+                disk += shifted[i, j]*math.expm1(abs(rates[j])*width[i]*radius)/abs(rates[j])
+            if disk/g_right[i] > 0.5:
+                continue
+        for k in range(1, order+1):
+            g[k] = 0.0
+            for j in range(4):
+                term = shifted[i, j]*width[i]/g_right[i]
+                for power in range(1, k):
+                    term *= rates[j]*width[i]/(power+1)
+                g[k] += term
+        f[0] = 1.0
+        for n in range(1, order+1):
+            f[n] = 0.0
+            for k in range(1, n+1):
+                f[n] -= (1.0-k/(2*n))*g[k]*f[n-k]
+        mean = 0.0
+        for n in range(order+1):
+            mean += f[n]/(n+1)
+        phase[i] = width[i]*math.sqrt(today/g_right[i])*mean
+        change = 0.0
+        for j in range(4):
+            change += shifted[i, j]*math.expm1(rates[j]*width[i])/rates[j]
+        # 原求积的漂移为 dv**2 * mean_weight。由相位积分消去 mean_weight。
+        drift[i] = phase[i]*change/(2*math.sqrt(today)*(math.sqrt(g_right[i]+change)
+                                                       + math.sqrt(g_right[i])))
+        # On |t| <= radius, |G(r+width*t)/G(r)-1| <= 1/2.
+        # 中文：Cauchy 界给出遗漏系数不超过 sqrt(2)*radius**(-n)。
+        bound[i] = (math.sqrt(2.0)*radius**(-order-1)/(1.0-1.0/radius)/mean
+                    + 64*np.finfo(np.float64).eps)
+    return phase, drift, bound
+
+
 def present_phase_coefficients(m, Nv, Phi_grid, Phi_mid, curvature_tolerance):
     """Integrate the present-day phase on curved panels in a regular coordinate.
 
@@ -847,6 +900,20 @@ def present_phase_coefficients(m, Nv, Phi_grid, Phi_mid, curvature_tolerance):
         today + matter * np.expm1(3.0 * right) + stiff * np.expm1(6.0 * right)
         + radiation * np.expm1(4.0 * right)
     )
+    # The analytic series avoids inverse-map Newton iterations on regular disks.
+    # 中文：解析圆盘内直接积分，靠近闭合层的其余面板继续使用原求积。
+    series_phase, series_drift, series_bound = _present_phase_taylor(
+        width[:, 0], shifted_terms, g_right, today, rates)
+    use_series = series_phase > 0.0
+    result = np.zeros((3, Phi_mid.size - start), dtype=np.float64)
+    slots = panels[use_series] - start
+    result[0, slots] = series_phase[use_series]
+    result[1, slots] = series_drift[use_series]
+    result[2, slots] = series_bound[use_series]
+    if np.all(use_series):
+        return start, result
+    panels, width = panels[~use_series], width[~use_series]
+    beta, slope, g_right = beta[~use_series], slope[~use_series], g_right[~use_series]
     v_right = np.sqrt(g_right / slope)
     q_width = np.sum(beta * np.expm1(width * rates) / rates, axis=1)
     dv = q_width / (np.sqrt(v_right * v_right + q_width) + v_right)
@@ -875,14 +942,13 @@ def present_phase_coefficients(m, Nv, Phi_grid, Phi_mid, curvature_tolerance):
     fraction = q_width / (radius * (1.0 - eta))
     valid = (fraction > 0.0) & (fraction < 1.0) & (mean_weight > 0.0)
     if not np.any(valid):
-        return None
+        return (start, result) if np.any(use_series) else None
     fraction = fraction[valid]
     relative_phase_error = (
         2.0 * fraction**10 / ((1.0 - fraction) * (1.0 - eta) * mean_weight[valid])
         + 8.0 * np.finfo(np.float64).eps
     )
     selected = panels[valid] - start
-    result = np.zeros((3, Phi_mid.size - start), dtype=np.float64)
     result[0, selected] = 2.0 * dv[valid] * np.sqrt(today / slope[valid]) * mean_weight[valid]
     result[1, selected] = dv[valid] ** 2 * mean_weight[valid]
     result[2, selected] = relative_phase_error
