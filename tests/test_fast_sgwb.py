@@ -15,6 +15,18 @@ def _make_model(**kw):
     return LCDM_SG(**defaults)
 
 
+def test_pre_reheat_transfer_matches_independent_ode():
+    for z, h in ((-7., .04), (-3., 1.), (-.1, .2), (2., .3)):
+        def rhs(n, state):
+            w = np.exp(z + .5*n)
+            return (-state[0]-w*state[1], w*state[0]+state[1])
+
+        initial = np.array([.7, -.4])
+        ref = solve_ivp(rhs, (0., h), initial, method="DOP853", rtol=2e-13, atol=2e-14).y[:, -1]
+        actual = FS._pre_reheat_transfer(*initial, z, h)
+        np.testing.assert_allclose(actual, ref, rtol=3e-11, atol=3e-12)
+
+
 def test_set_col_step_validates():
     FS.set_col_step(4)
     for bad in (0, 9, -1, 'x'):

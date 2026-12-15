@@ -1645,6 +1645,54 @@ def _scaled_step_with_w(xh, yh, z_mid, h):
     return (c - si) * xh - w * si * yh, w * si * xh + (c + si) * yh, w
 
 
+@njit(cache=True)
+def _pre_reheat_basis(s):
+    """Fundamental solutions for q=1/2, using spherical Bessel orders 1 and 2."""
+    w = .5*s
+    if s < 1.:
+        j1, j2 = s/3., s*s/15.
+        t1, t2 = j1, j2
+        for k in range(1, 10):
+            t1 *= -s*s/(2*k*(2*k+3))
+            t2 *= -s*s/(2*k*(2*k+5))
+            j1 += t1
+            j2 += t2
+    else:
+        j1 = math.sin(s)/(s*s)-math.cos(s)/s
+        j2 = (3./s**3-1./s)*math.sin(s)-3.*math.cos(s)/(s*s)
+    inv = 1./s
+    sn, cs = math.sin(s), math.cos(s)
+    y1 = -cs*inv*inv-sn*inv
+    y2 = cs*inv-3.*sn*inv*inv-3.*cs*inv*inv*inv
+    return w*j2, w*y2, -w*j1, -w*y1
+
+
+@njit(cache=True)
+def _pre_reheat_transfer(x, y, z, h):
+    """Advance the exact sigma=1 background with z'=1/2.
+
+    中文：令 s=2 exp(z)，基解为 (s/2)(j₂,-j₁) 和 (s/2)(y₂,-y₁)。
+    基矩阵行列式为 −1/4。大相位采用相位增量，避免相减两个大角度。
+    """
+    if not (-19. <= z <= 220. and 0. <= h <= 200.):
+        return math.nan, math.nan
+    s0 = 2.*math.exp(z)
+    s1 = s0*math.exp(.5*h)
+    if s0 < 1.:
+        a, b, c, d = _pre_reheat_basis(s0)
+        e, f, g, j = _pre_reheat_basis(s1)
+        u, v = -4.*(d*x-b*y), -4.*(-c*x+a*y)
+        return e*u+f*v, g*u+j*v
+    theta = s0*math.expm1(.5*h)
+    sn, cs = math.sin(theta), math.cos(theta)
+    inv0, inv1 = 1./s0, 1./s1
+    a0, b0, c0 = 3.*inv0*inv0-1., -3.*inv0, -inv0
+    a1, b1, c1 = 3.*inv1*inv1-1., -3.*inv1, -inv1
+    u, v = c0*x-a0*y, x-b0*y
+    return ((a1*sn+b1*cs)*u+(b1*sn-a1*cs)*v,
+            (c1*sn+cs)*u+(sn-c1*cs)*v)
+
+
 @njit(cache=True, inline="always")
 def _phase_substeps(h_step, z_mid, phase_max):
     """Return the minimum sub-step count for a bounded phase increment.
@@ -2555,7 +2603,27 @@ def solve_kernel(
                     h_step = h
                 z_node = zz
                 z_mid_step = z0 + Phi_mid[k] - Phi0
-                if k == kink_index and 0.0 < kink_fraction < 1.0:
+                # 再加热前 σ=1，z'=1/2。直接跨到下一个输出节点或 kink 左端。
+                # 若跨越尾部交接阈值，保留原路径确定交接前的最后一个节点。
+                jump = k + 1
+                if kink_index > k and 0.0 < kink_fraction < 1.0:
+                    target = min(kink_index, next_assembly_k if assemble else kink_index)
+                    if target > k + 1 and z0 + Phi_grid[target] - Phi0 >= mode_z_tail:
+                        lo, hi = k + 1, target
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if z0 + Phi_grid[mid] - Phi0 < mode_z_tail:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        target = lo - 1
+                    if target > k + 1:
+                        rx, ry = _pre_reheat_transfer(xh, yh, z_node, Nv[target] - Nv[k])
+                        if math.isfinite(rx) and math.isfinite(ry):
+                            xh, yh, jump = rx, ry, target
+                if jump > k + 1:
+                    pass
+                elif k == kink_index and 0.0 < kink_fraction < 1.0:
                     # Split the unique interval containing N_re.  Phi_re is
                     # computed from the two background regimes, so neither
                     # transfer sub-step samples across the sigma kink.
@@ -2634,7 +2702,7 @@ def solve_kernel(
                         xh /= size
                         yh /= size
                         log_gain += math.log(size)
-                k += 1
+                k = jump
                 zz = z0 + Phi_grid[k] - Phi0
                 if k == next_assembly_k:
                     if assemble or k == nv - 1:
