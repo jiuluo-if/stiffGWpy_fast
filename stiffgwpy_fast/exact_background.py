@@ -1273,6 +1273,24 @@ def exact_phi_s2_split(m, Nv, DN_eff, sigma_nodes=None, *, relative_scale=False)
             kink_index, float(kink_fraction), float(phi_re))
 
 
+@njit(cache=True, inline="always")
+def _sigma_hermite_stencil(Nv, left, right, i, kink_index):
+    """Return second differences on a uniform, smooth sigma stencil.
+
+    中文：跨再加热边界或非均匀网格时保留原梯形积分。
+    """
+    if i < 1 or i + 2 >= len(Nv) or i - 1 <= kink_index <= i + 1:
+        return False, 0.0, 0.0
+    h = Nv[i + 1] - Nv[i]
+    if (abs((Nv[i] - Nv[i - 1]) - h) > 1e-8 * h
+            or abs((Nv[i + 2] - Nv[i + 1]) - h) > 1e-8 * h
+            or left[i - 1] != right[i - 1] or left[i] != right[i]
+            or left[i + 1] != right[i + 1] or left[i + 2] != right[i + 2]):
+        return False, 0.0, 0.0
+    return (True, (left[i - 1] - left[i]) + (left[i + 1] - left[i]),
+            (left[i] - left[i + 1]) + (left[i + 2] - left[i + 1]))
+
+
 @njit(cache=True)
 def _fast_phi_s2_fill(Nv, nodes_left, nodes_right, kink_index,
                       kink_fraction, sig_left, sig_re, sig_right,
@@ -1295,6 +1313,12 @@ def _fast_phi_s2_fill(Nv, nodes_left, nodes_right, kink_index,
         mid_sigma[i] = 0.5 * (nodes_left[i] + nodes_right[i + 1])
         integral[i] = h_arr[i] * (
             nodes_left[i] + 4.0 * mid_sigma[i] + nodes_right[i + 1]) / 6.0
+        smooth, delta0, delta1 = _sigma_hermite_stencil(Nv, nodes_left, nodes_right, i, kink_index)
+        if smooth:
+            # Integrate the cubic Hermite polynomial with centered slopes.
+            integral[i] -= h_arr[i] * (delta0 + delta1) / 24.0
+            # Store the half-panel correction in the value used by F_mid.
+            mid_sigma[i] -= (11.0 * delta0 + 5.0 * delta1) / 32.0
     left_integral = 0.0
     if 0 <= kink_index < n - 1 and 0.0 < kink_fraction < 1.0:
         left_h = h_arr[kink_index] * kink_fraction

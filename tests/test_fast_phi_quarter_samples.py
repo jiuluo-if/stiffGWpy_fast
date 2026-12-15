@@ -10,6 +10,29 @@ from stiffgwpy_fast.exact_background import (
 from stiffgwpy_fast.stiff_SGWB import LCDM_SG
 
 
+def test_smooth_sigma_hermite_integrates_quadratic_and_skips_kink():
+    nodes = np.arange(9, dtype=np.float64) * 0.01
+    sigma = 1.0 + 0.3 * nodes + 0.4 * nodes**2
+    n = nodes.size
+    work = [np.empty(n - 1), np.empty(n - 1), np.empty(n - 1),
+            np.empty(n), np.empty(n - 1), np.empty(n), np.empty(n - 1),
+            np.empty(n), np.empty(n)]
+    exact_background._fast_phi_s2_fill(
+        nodes, sigma, sigma, -1, 0.0, 0.0, 0.0, 0.0, *work, True
+    )
+    phi, mid = work[5], work[6]
+
+    def primitive(x):
+        return x + 0.15 * x**2 + (0.4 / 3.0) * x**3
+
+    for i in range(1, n - 2):
+        for endpoint, actual in ((nodes[i + 1], phi[i + 1]),
+                                 ((nodes[i] + nodes[i + 1]) / 2, mid[i])):
+            expected = 1.5 * (primitive(endpoint) - primitive(nodes[i])) - (endpoint - nodes[i])
+            np.testing.assert_allclose(actual - phi[i], expected, atol=2e-15, rtol=0)
+    assert not exact_background._sigma_hermite_stencil(nodes, sigma, sigma, 3, 4)[0]
+
+
 def test_quarter_primitives_match_refined_local_integrals():
     model = LCDM_SG(
         Omega_bh2=0.0223828, Omega_ch2=0.1201075, H0=67.32117,
