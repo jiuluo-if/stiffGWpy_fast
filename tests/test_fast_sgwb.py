@@ -389,6 +389,19 @@ def test_kink_path_uses_frequency_only_preparation(monkeypatch):
     assert len(calls) == 2
 
 
+def test_background_reuse_accounts_for_feedback_condition():
+    """复用误差随映射斜率和缓存参数差变化。"""
+    allowed = FS._feedback_allows_background_reuse
+    assert not allowed(None, 0.0, None, 1.0, 1e-6)
+    assert allowed(1.0, 1.0, 0.9, 1.0, 1e-6)
+    assert allowed(1.0, 1.0001, 0.0, 1.0, 1e-6)
+    assert allowed(1.0, 1.0001, 0.001, 1.0, 1e-6)
+    assert not allowed(1.0, 1.0001, 0.5, 1.0, 1e-6)
+    assert not allowed(1.0, 1.0001, 0.99, 1.0, 1e-6)
+    assert not allowed(1.0, 1.0001, 1.01, 1.0, 1e-6)
+    assert not allowed(1.0, 1.0001, float('inf'), 1.0, 1e-6)
+
+
 def test_kink_path_reuses_stable_exact_primitive(monkeypatch):
     """Small background updates may reuse the exact primitive safely."""
     from stiffgwpy_fast import exact_background as EB

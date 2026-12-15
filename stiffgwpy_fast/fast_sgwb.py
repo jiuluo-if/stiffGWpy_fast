@@ -171,6 +171,24 @@ _EXACT_PRIMITIVE_REUSE_TOL = 1.0e-4
 _OUTER_FULL_REUSE_ENABLED = True
 _OUTER_FULL_REUSE_SIGMA_TOL = 1.0e-4
 _OUTER_FULL_REUSE_FHOR_TOL = 1.0e-4
+_FEEDBACK_SECANT_MIN_SPAN = math.sqrt(np.finfo(np.float64).eps)
+
+
+def _feedback_allows_background_reuse(cached_dn, current_dn, slope, gw, tol):
+    """Estimate the effect of cached background drift on the fixed-point map.
+
+    中文：割线只提供局部敏感性估计。缺少可分辨的割线时沿用原背景包络门控。
+    """
+    if cached_dn is None:
+        return False
+    delta = abs(current_dn - cached_dn)
+    if delta == 0.0 or slope is None:
+        return True
+    if not math.isfinite(slope) or abs(slope) >= 1.0:
+        return False
+    # 收缩假设下，根扰动由映射扰动除以 1-|F'| 控制。
+    margin = 1.0 - abs(slope)
+    return abs(slope) * delta <= tol * max(abs(gw), 1e-300) * margin
 
 
 def _integer_setting(name, value):
@@ -3701,6 +3719,10 @@ def _SGWB_iter_fast_impl(
     kink_index = -1
     kink_fraction = 0.0
     phi_re = 0.0
+    feedback_last_dn = None
+    feedback_last_map = None
+    feedback_slope = None
+    primitive_dn = None
     exact_primitive = None
     exact_Nv = None
     exact_sigma = None
@@ -3776,6 +3798,11 @@ def _SGWB_iter_fast_impl(
                         float(np.max(np.abs(m.sigma - outer_sigma_prev))) <= _OUTER_FULL_REUSE_SIGMA_TOL
                         and float(np.max(np.abs(m.f_hor - outer_f_hor_prev))) <= _OUTER_FULL_REUSE_FHOR_TOL
                     )
+                if outer_background_stable and not _feedback_allows_background_reuse(
+                    feedback_last_dn, float(m.cosmo_param["DN_eff"]), feedback_slope,
+                    DN_gw_list[-1], tol,
+                ):
+                    outer_background_stable = False
                 _, outer_sigma_prev, outer_f_hor_prev = _retain_outer_background_snapshot(m.Nv, m.sigma, m.f_hor)
             support_grid = None
             if freq_grid == "grid_independent":
@@ -3975,7 +4002,11 @@ def _SGWB_iter_fast_impl(
                 # 内部再加热事件由区间比例拆分，末步单独传宽度。
                 Sv, f_hor, j0s, z0s, fp_minus = prep_frequency_only(m, Nv, freqs)
                 reuse_exact = (
-                    exact_primitive is not None
+                    _feedback_allows_background_reuse(
+                        primitive_dn, float(m.cosmo_param["DN_eff"]), feedback_slope,
+                        DN_gw_list[-1], tol,
+                    )
+                    and exact_primitive is not None
                     and exact_Nv is not None
                     and exact_sigma is not None
                     and exact_f_hor is not None
@@ -4001,6 +4032,7 @@ def _SGWB_iter_fast_impl(
                         exact_primitive = fast_phi_s2_split(
                             m, Nv, m.cosmo_param["DN_eff"], sigma_nodes=m.sigma, relative_scale=relative_scale
                         )
+                    primitive_dn = float(m.cosmo_param["DN_eff"])
                     exact_Nv, exact_sigma, exact_f_hor = _retain_outer_background_snapshot(Nv, m.sigma, m.f_hor)
                     Phi_grid, Phi_mid, S2, S2inv, kink_index, kink_fraction, phi_re = exact_primitive
                 h_arr = None
@@ -4554,6 +4586,15 @@ def _SGWB_iter_fast_impl(
                     m.fast_failure_reason = "tensor_amplitude_underflow"
                     m.fast_failure_detail = "dn_gw_root_quantization"
                     break
+            # 仅用新计算的传播映射估计局部反馈，避免复用结果产生零斜率。
+            if (not kink_split or primitive_dn == float(m.cosmo_param["DN_eff"])) and not (
+                outer_background_stable and grid_same and _iter > 0 and not log_amplitude_mode
+            ):
+                fresh_dn = float(m.cosmo_param["DN_eff"])
+                if (feedback_slope is None and feedback_last_dn is not None
+                    and abs(fresh_dn - feedback_last_dn) > _FEEDBACK_SECANT_MIN_SPAN * max(1.0, abs(fresh_dn))):
+                    feedback_slope = (DN_gw_new - feedback_last_map) / (fresh_dn - feedback_last_dn)
+                feedback_last_dn, feedback_last_map = fresh_dn, DN_gw_new
             if physical_guard and DN_eff_orig + DN_gw_new > 5:
                 m.fast_failure_reason = "shared_Neff_guard"
                 print("SGWB_iter_fast: total N_eff too large, aborting.")
