@@ -28,6 +28,7 @@ import math
 import os as _os
 from contextlib import nullcontext
 from dataclasses import fields, replace
+from functools import lru_cache
 from threading import RLock
 
 import numpy as np
@@ -2513,6 +2514,78 @@ def _mode_state(x, y, index, start, log_gain, relative_background):
     return scale * x, scale * y
 
 
+@lru_cache(maxsize=16)
+def _superhorizon_collocation_layout(h, col_step):
+    """Prepare shared integration and output matrices for aligned four-e-fold blocks."""
+    from numpy.polynomial import chebyshev as ch
+
+    steps = int(4.0 / (h * col_step)) * col_step
+    if steps < col_step:
+        return None
+    width = steps * h
+    count = 20
+    nodes = -np.cos(np.pi * np.arange(count) / (count - 1))
+    t = (nodes + 1.0) / 2.0
+    coefficients = np.linalg.solve(ch.chebvander(nodes, count - 1), np.eye(count))
+    primitive = ch.chebint(coefficients, axis=0, lbnd=-1.0)
+    q = 0.5 * width * ch.chebvander(nodes, count) @ primitive
+    inverse = np.linalg.solve(np.eye(count) + 2.0 * q, np.eye(count))
+    r = inverse @ q
+    decay = inverse @ np.ones(count)
+    positions = np.arange(col_step, steps + 1, col_step) / steps
+    bary = (-1.0) ** np.arange(count)
+    bary[[0, -1]] *= 0.5
+    output = np.empty((positions.size, count))
+    for i, position in enumerate(positions):
+        delta = position - t
+        hit = np.flatnonzero(np.abs(delta) < 1e-14)
+        if hit.size:
+            output[i] = 0.0
+            output[i, hit[0]] = 1.0
+        else:
+            row = bary / delta
+            output[i] = row / np.sum(row)
+    return steps, width, t, q, r, decay, output, np.exp(width * positions)
+
+
+@njit(cache=True)
+def _superhorizon_collocation(x, y, phi, mid, start, z0, layout, iterations):
+    """Solve T'=ωY, Y'=-2Y-ωT on a short-phase block.
+
+    中文：用含阻尼的积分矩阵迭代。原状态为 e^N(Y,T)，
+    在收缩变量中进行迭代，避免长区间的对角增长。
+    """
+    steps, width, nodes, q, r, decay, _, _ = layout
+    n = nodes.size
+    omega = np.empty(n)
+    for i in range(n):
+        position = nodes[i] * steps
+        k = min(int(position), steps - 1)
+        u = position - k
+        a, b, c = phi[start + k], phi[start + k + 1], mid[start + k]
+        value = a + u * (b - a) + 4.0 * u * (1.0 - u) * (c - 0.5 * (a + b))
+        omega[i] = math.exp(z0 + value - phi[start])
+    t = np.full(n, y)
+    v = decay * x
+    tmp = np.empty(n)
+    for _ in range(iterations):
+        for j in range(n):
+            tmp[j] = omega[j] * v[j]
+        for j in range(n):
+            value = y
+            for k in range(n):
+                value += q[j, k] * tmp[k]
+            t[j] = value
+        for j in range(n):
+            tmp[j] = omega[j] * t[j]
+        for j in range(n):
+            value = decay[j] * x
+            for k in range(n):
+                value -= r[j, k] * tmp[k]
+            v[j] = value
+    return t, v
+
+
 @njit(parallel=True, cache=True)
 def solve_kernel(
     Nv,
@@ -2552,6 +2625,7 @@ def solve_kernel(
     present_phase=None,
     terminal_log_scale=None,
     geometric_freqs=None,
+    superhorizon_layout=None,
 ):
     """Integrate independent modes and write their coarse output rows.
 
@@ -2624,7 +2698,64 @@ def solve_kernel(
                 # 再加热前 σ=1，z'=1/2。直接跨到下一个输出节点或 kink 左端。
                 # 若跨越尾部交接阈值，保留原路径确定交接前的最后一个节点。
                 jump = k + 1
-                if kink_index > k and 0.0 < kink_fraction < 1.0:
+                if (
+                    superhorizon_layout is not None
+                    and kink_index >= 0 and k > kink_index
+                    and k % col_step == 0
+                ):
+                    block_steps, block_width, _, _, _, _, output_matrix, gains = superhorizon_layout
+                    target = k + block_steps
+                    # 连续 Volterra 余项由相位长度控制。
+                    # 仅在端点可能满足预算时扫描二次背景的 Bernstein 上界。
+                    log_limit = math.log(4.0 / block_width)
+                    if target < nv - 1 and max(
+                        z_node, z0 + Phi_grid[target] - Phi0
+                    ) <= log_limit:
+                        upper = -math.inf
+                        for panel in range(k, target):
+                            bound = max(
+                                Phi_grid[panel], Phi_grid[panel + 1],
+                                2.0 * Phi_mid[panel]
+                                - 0.5 * (Phi_grid[panel] + Phi_grid[panel + 1]),
+                            )
+                            upper = max(upper, bound)
+                        if z0 + upper - Phi0 <= min(log_limit, mode_z_tail):
+                            phase_bound = block_width * math.exp(z0 + upper - Phi0)
+                            iterations = 6 if phase_bound <= 0.5 else 10 if phase_bound <= 2.0 else 15
+                            tn, vn = _superhorizon_collocation(
+                                xh, yh, Phi_grid, Phi_mid, k, z_node, superhorizon_layout,
+                                iterations,
+                            )
+                            if assemble:
+                                for row in range(gains.size):
+                                    index = k + (row + 1) * col_step
+                                    rx, ry = 0.0, 0.0
+                                    for j in range(tn.size):
+                                        rx += output_matrix[row, j] * vn[j]
+                                        ry += output_matrix[row, j] * tn[j]
+                                    rx *= gains[row]
+                                    ry *= gains[row]
+                                    zz_out = z0 + Phi_grid[index] - Phi0
+                                    slot = index // col_step
+                                    if log_power_scale is not None:
+                                        state_log_scale = (
+                                            log_gain + relative_background[0][index]
+                                            - relative_background[0][j0]
+                                        )
+                                        assemble_main_log_scaled(
+                                            Ogw, Oj, Opgw, m, slot, n_coarse - 1, S2[index],
+                                            rx, ry, zz_out, state_log_scale,
+                                            log_power_scale[m], log_base_signal_out,
+                                        )
+                                    else:
+                                        ax, ay = _mode_state(
+                                            rx, ry, index, j0, log_gain, relative_background
+                                        )
+                                        assemble_main(Ogw, Oj, Opgw, m, slot, S2[index], ax, ay, zz_out, Pt)
+                            xh, yh = gains[-1] * vn[-1], gains[-1] * tn[-1]
+                            jump = target
+                            next_assembly_k = target + col_step
+                if jump == k + 1 and kink_index > k and 0.0 < kink_fraction < 1.0:
                     target = min(kink_index, next_assembly_k if assemble else kink_index)
                     if target > k + 1 and z0 + Phi_grid[target] - Phi0 >= mode_z_tail:
                         lo, hi = k + 1, target
@@ -4370,6 +4501,10 @@ def _SGWB_iter_fast_impl(
                     else {"Phi_quarters": Phi_quarters}
                 )
                 kernel_kwargs = dict(quarter_kwargs)
+                if h_arr is None and kink_index >= 0 and kink_split:
+                    layout = _superhorizon_collocation_layout(float(h), int(col_step))
+                    if layout is not None:
+                        kernel_kwargs["superhorizon_layout"] = layout
                 if terminal_log_scale is not None:
                     kernel_kwargs["terminal_log_scale"] = terminal_log_scale
                 if Phi_quarters is not None:

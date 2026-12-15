@@ -27,6 +27,34 @@ def test_pre_reheat_transfer_matches_independent_ode():
         np.testing.assert_allclose(actual, ref, rtol=3e-11, atol=3e-12)
 
 
+@pytest.mark.parametrize("z0,slope,curve,iterations", [
+    (-8., .5, 0., 6), (-5., .5, .02, 10), (-3.5, .5, 0., 10), (-2.1, .5, 0., 15),
+])
+def test_superhorizon_collocation_outputs_match_continuous_system(z0, slope, curve, iterations):
+    layout = FS._superhorizon_collocation_layout(.005, 8)
+    steps, width, nodes, _, _, _, output, gains = layout
+    grid = np.arange(steps + 1) * .005
+    middle = (grid[:-1] + grid[1:]) / 2
+    phi = slope * grid + curve * grid**2
+    mid = slope * middle + curve * middle**2
+    x, y = .37, 1.
+    tn, vn = FS._superhorizon_collocation(x, y, phi, mid, 0, z0, layout, iterations)
+
+    def rhs(n, state):
+        w = np.exp(z0 + slope * n + curve * n**2)
+        t, v = state
+        return w * v, -2 * v - w * t
+
+    positions = np.arange(8, steps + 1, 8) * .005
+    reference = solve_ivp(rhs, (0., width), (y, x), t_eval=positions,
+                          method="DOP853", rtol=2e-13, atol=2e-14)
+    assert reference.success
+    np.testing.assert_allclose(output @ tn, reference.y[0], rtol=2e-9, atol=2e-11)
+    np.testing.assert_allclose(output @ vn, reference.y[1], rtol=2e-9, atol=2e-11)
+    np.testing.assert_allclose(gains, np.exp(positions), rtol=2e-15)
+    assert nodes[0] == 0. and nodes[-1] == 1.
+
+
 def test_set_col_step_validates():
     FS.set_col_step(4)
     for bad in (0, 9, -1, 'x'):
