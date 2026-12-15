@@ -15,6 +15,7 @@ See ``docs/accuracy.md`` for the measured, scope-limited accuracy evidence.
 """
 
 import math
+from functools import lru_cache
 
 import numpy as np
 from numba import njit
@@ -577,6 +578,146 @@ def _primitive_scales(psi, relative_scale):
     return np.exp(psi), np.exp(-0.5 * psi), False, False
 
 
+_THERMAL_NODES, _THERMAL_WEIGHTS = np.polynomial.legendre.leggauss(4)
+
+
+def _thermal_coefficients(x):
+    """Evaluate spline coefficients at quadrature nodes and endpoints."""
+    widths = np.diff(x)
+    samples = x[:-1, None] + widths[:, None] * (0.5 + 0.5 * _THERMAL_NODES)
+    flat = samples.ravel()
+    residual = 3.0 * gp.spl_rhop(flat) - 4.0 * gp.spl_rho(flat) - gp.spl_rho(flat, 1)
+    end_residual = 3.0 * gp.spl_rhop(x) - 4.0 * gp.spl_rho(x) - gp.spl_rho(x, 1)
+    locations = np.r_[flat, x]
+    decay = np.exp(-3.0 * locations)
+    expansion = np.exp(locations)
+    coefficients = np.vstack((
+        -np.expm1(-3.0 * locations),
+        2.0 * np.sinh(3.0 * locations),
+        decay,
+        expansion - decay,
+        gp.Omega_ph2 * gp.spl_rho(locations) * expansion,
+        0.5 * gp.Omega_ph2 * expansion * np.r_[residual, end_residual],
+    ))
+    return widths, coefficients
+
+
+@lru_cache(maxsize=1)
+def _thermal_static_quadrature():
+    """Prepare all complete thermal panels once for varying reheating times."""
+    lower, upper = float(gp.N_fin), float(gp.N_max)
+    x = np.unique(np.r_[lower, gp.spl_rho.x[
+        (gp.spl_rho.x > lower) & (gp.spl_rho.x < upper)
+    ], upper])
+    widths, coefficients = _thermal_coefficients(x)
+    return x, widths, coefficients
+
+
+@lru_cache(maxsize=1)
+def _thermal_quadrature(upper):
+    """Reuse complete panels and evaluate only the final partial panel."""
+    x, widths, coefficients = _thermal_static_quadrature()
+    if upper >= x[-1]:
+        return x, widths, coefficients
+    stop = int(np.searchsorted(x, upper, side='left'))
+    complete = stop if x[stop] == upper else stop - 1
+    panel_count = widths.size
+    samples = coefficients[:, :4 * complete]
+    endpoints = coefficients[:, 4 * panel_count:4 * panel_count + complete + 1]
+    if x[stop] == upper:
+        return x[:stop + 1], widths[:complete], np.concatenate((samples, endpoints), axis=1)
+    last_width, last = _thermal_coefficients(np.array([x[complete], upper]))
+    return (
+        np.r_[x[:complete + 1], upper], np.r_[widths[:complete], last_width],
+        np.concatenate((samples, last[:, :4], endpoints, last[:, -1:]), axis=1),
+    )
+
+
+@njit(cache=True)
+def _thermal_derivatives(coefficients, matter, stiff, anchor, radiation):
+    result = np.empty(coefficients.shape[1], dtype=np.float64)
+    for i in range(result.size):
+        h2 = (matter * coefficients[0, i] + stiff * coefficients[1, i]
+              + anchor * coefficients[2, i] + radiation * coefficients[3, i]
+              + coefficients[4, i])
+        if not math.isfinite(h2) or h2 <= 0.0:
+            return np.empty(0, dtype=np.float64)
+        result[i] = coefficients[5, i] / h2
+    return result
+
+
+def thermal_closure_correction(m, DN_eff):
+    """Integrate the mismatch between the thermal splines and H² closure.
+
+    The tabulated pressure and density are interpolated independently. For
+    x=N_inf-N their differential identity has residual
+    Omega_ph exp(x) (3 rho_p - 4 rho - d rho/dx) / (2 H²) in z'.
+    Return absolute N and the accumulated correction to z, in increasing N.
+    """
+    d = m.derived_param
+    key = (d['N_inf'], d['N_re'], d['Omega_mh2'], d['Omega_sh2'],
+           d['h'], float(DN_eff))
+    cached = getattr(m, '_thermal_closure_cache', None)
+    if cached is not None and cached[0] == key:
+        return cached[1:]
+    upper = min(float(d['N_re']), float(gp.N_max))
+    lower = float(gp.N_fin)
+    if upper <= lower:
+        return None
+    x, widths, coefficients = _thermal_quadrature(upper)
+    anchor = d['h'] ** 2 - gp.Omega_mnuh2 - 2.0 * gp.Omega_nh2 / 3.0 - gp.Omega_ph2
+    radiation = gp.Omega_ph2 * 7.0 / 8.0 * (4.0 / 11.0) ** (4.0 / 3.0) * DN_eff
+    derivative = _thermal_derivatives(
+        coefficients, d['Omega_mh2'], d['Omega_sh2'], anchor, radiation
+    )
+    if derivative.size == 0:
+        samples = x[:-1, None] + widths[:, None] * (0.5 + 0.5 * _THERMAL_NODES)
+        locations = np.r_[samples.ravel(), x]
+        log_h2 = _log_H2_vec(d['N_inf'] - locations, m, DN_eff)
+        with np.errstate(over='ignore', invalid='ignore'):
+            derivative = np.sign(coefficients[5]) * np.exp(
+                np.log(np.abs(coefficients[5])) - log_h2
+            )
+    if derivative.size == 0 or not np.isfinite(derivative).all():
+        return None
+    count = widths.size * 4
+    increments = 0.5 * widths * (derivative[:count].reshape(-1, 4) @ _THERMAL_WEIGHTS)
+    coordinates = d['N_inf'] - x[::-1]
+    correction = np.r_[0.0, np.cumsum(increments[::-1])]
+    slope = derivative[count:][::-1].copy()
+    m._thermal_closure_cache = (key, coordinates, correction, slope)
+    return coordinates, correction, slope
+
+
+@njit(cache=True)
+def _interpolate_thermal_closure(points, coordinates, correction, slope):
+    result = np.empty(points.size, dtype=np.float64)
+    for i in range(points.size):
+        point = points[i]
+        if point <= coordinates[0]:
+            result[i] = correction[0]
+        elif point >= coordinates[-1]:
+            result[i] = correction[-1]
+        else:
+            index = np.searchsorted(coordinates, point) - 1
+            width = coordinates[index + 1] - coordinates[index]
+            t = (point - coordinates[index]) / width
+            result[i] = (
+                (1.0 + 2.0 * t) * (1.0 - t) ** 2 * correction[index]
+                + t * (1.0 - t) ** 2 * width * slope[index]
+                + t ** 2 * (3.0 - 2.0 * t) * correction[index + 1]
+                + t ** 2 * (t - 1.0) * width * slope[index + 1]
+            )
+    return result
+
+
+def interpolate_thermal_closure(points, closure):
+    """Interpolate the integrated closure using its known endpoint derivatives."""
+    values = np.asarray(points, dtype=np.float64)
+    result = _interpolate_thermal_closure(values.reshape(-1), *closure)
+    return result.reshape(values.shape)
+
+
 def _h2_identity_primitives(m, Nv, DN_eff, midpoints, *, relative_scale=False):
     """Build exact background primitives from the smooth-branch H2 identity.
 
@@ -636,12 +777,116 @@ def _h2_identity_primitives(m, Nv, DN_eff, midpoints, *, relative_scale=False):
     F_mids = mids - n0
     F_nodes[post_nodes] -= (log_h2_nodes - log_anchor) / 3.0
     F_mids[post_mids] -= (log_h2_mids - log_anchor) / 3.0
+    closure = thermal_closure_correction(m, DN_eff)
+    if closure is not None:
+        origin = interpolate_thermal_closure(n0, closure)
+        F_nodes += (interpolate_thermal_closure(nodes, closure) - origin) / 1.5
+        F_mids += (interpolate_thermal_closure(mids, closure) - origin) / 1.5
     phi_nodes = 1.5 * F_nodes - nodes + n0
     phi_mids = 1.5 * F_mids - mids + n0
     psi = 3.0 * F_nodes - 4.0 * nodes
     s2, s2inv, use_relative, _ = _primitive_scales(psi, relative_scale)
     phi_re = 0.5 * (n_re - n0) if n0 < n_re <= nodes[-1] else 0.0
     return (phi_nodes, phi_mids, s2, s2inv, use_relative, float(phi_re)), None, None
+
+
+_PHASE_GAUSS_NODES, _PHASE_GAUSS_WEIGHTS = np.polynomial.legendre.leggauss(10)
+_PHASE_GAUSS_NODES = 0.5 * (1.0 + _PHASE_GAUSS_NODES)
+_PHASE_GAUSS_WEIGHTS *= 0.5
+
+
+def present_phase_coefficients(m, Nv, Phi_grid, Phi_mid, curvature_tolerance):
+    """Integrate the present-day phase on curved panels in a regular coordinate.
+
+    With x = N_inf - N and G = exp(x) H², write Q = (G - G_right) / G'_right
+    and v = sqrt(G / G'_right). The phase derivative in v is proportional to
+    1/Q', which stays smooth as G_right / G'_right tends to zero. The returned
+    coefficients are shared by all modes. None delegates to ordinary transfer.
+
+    中文：以 sqrt(G / G'_right) 为坐标，使末端薄层中的相位导数保持平滑。
+    每个有效面板的相位及对角项系数可供全部频率共用。
+    """
+    d = m.derived_param
+    today = d['h'] ** 2
+    matter = d['Omega_mh2'] + gp.Omega_mnuh2
+    stiff = d['Omega_sh2']
+    radiation = (gp.Omega_ph2 + 2.0 / 3.0 * gp.Omega_nh2
+                 + gp.Omega_ph2 * 7.0 / 8.0 * (4.0 / 11.0) ** (4.0 / 3.0)
+                 * m.cosmo_param['DN_eff'])
+    scale = max(today, matter, stiff, radiation)
+    if not math.isfinite(scale) or scale <= 0.0:
+        return None
+    today, matter, stiff, radiation = (
+        today / scale, matter / scale, stiff / scale, radiation / scale
+    )
+    rates = np.array([1.0, 4.0, 2.0, -2.0])
+    derivative_terms = np.array([matter, 4.0 * stiff, 2.0 * radiation,
+                                 2.0 * (matter + stiff + radiation - today)])
+    if today <= 0.0 or not np.all(derivative_terms >= 0.0):
+        return None
+
+    # Stay within the high-mass-neutrino branch and on the post-reheating side.
+    # 只在高质量中微子分支和再加热之后使用该闭合式。
+    branch_width = min(math.log(gp.nu_today / 100.0), d['N_re'])
+    start = int(np.searchsorted(Nv, d['N_inf'] - branch_width, side='right'))
+    if start >= Phi_mid.size:
+        return None
+    curvature = Phi_grid[start:-1] + Phi_grid[start + 1:] - 2.0 * Phi_mid[start:]
+    panels = start + np.flatnonzero(np.abs(curvature) > curvature_tolerance)
+    if panels.size == 0:
+        return None
+
+    right = d['N_inf'] - Nv[panels + 1]
+    width = (Nv[panels + 1] - Nv[panels])[:, None]
+    shifted_terms = derivative_terms * np.exp(right[:, None] * rates)
+    slope = shifted_terms.sum(axis=1)
+    if not np.all(slope > 0.0):
+        return None
+    beta = shifted_terms / slope[:, None]
+    g_right = np.exp(-2.0 * right) * (
+        today + matter * np.expm1(3.0 * right) + stiff * np.expm1(6.0 * right)
+        + radiation * np.expm1(4.0 * right)
+    )
+    v_right = np.sqrt(g_right / slope)
+    q_width = np.sum(beta * np.expm1(width * rates) / rates, axis=1)
+    dv = q_width / (np.sqrt(v_right * v_right + q_width) + v_right)
+    v_offset = dv[:, None] * (1.0 - _PHASE_GAUSS_NODES)
+    q = v_offset * (2.0 * v_right[:, None] + v_offset)
+
+    # Invert the common, near-identity background map at the phase quadrature nodes.
+    # 各高斯节点仅反算一次共用的近恒等背景映射。
+    distance = np.minimum(q, width)
+    for _ in range(3):
+        exponent = distance[:, :, None] * rates
+        q_estimate = np.sum(beta[:, None, :] * np.expm1(exponent) / rates, axis=2)
+        derivative = np.sum(beta[:, None, :] * np.exp(exponent), axis=2)
+        distance = np.clip(distance - (q_estimate - q) / derivative, 0.0, width)
+    weights = 1.0 / np.sum(
+        beta[:, None, :] * np.exp(distance[:, :, None] * rates), axis=2
+    )
+    mean_weight = weights @ _PHASE_GAUSS_WEIGHTS
+
+    # Bound the quadrature truncation using the analytic inverse of Q. On
+    # |x| <= radius, |Q'-1| <= eta. The inverse is analytic on |q| < radius*(1-eta).
+    # The ten-node rule integrates the first ten Taylor coefficients of 1/Q'
+    # exactly since q is quadratic in the normalized v coordinate.
+    radius = 0.095
+    eta = math.expm1(4.0 * radius)
+    fraction = q_width / (radius * (1.0 - eta))
+    valid = (fraction > 0.0) & (fraction < 1.0) & (mean_weight > 0.0)
+    if not np.any(valid):
+        return None
+    fraction = fraction[valid]
+    relative_phase_error = (
+        2.0 * fraction**10 / ((1.0 - fraction) * (1.0 - eta) * mean_weight[valid])
+        + 8.0 * np.finfo(np.float64).eps
+    )
+    selected = panels[valid] - start
+    result = np.zeros((3, Phi_mid.size - start), dtype=np.float64)
+    result[0, selected] = 2.0 * dv[valid] * np.sqrt(today / slope[valid]) * mean_weight[valid]
+    result[1, selected] = dv[valid] ** 2 * mean_weight[valid]
+    result[2, selected] = relative_phase_error
+    return start, result
 
 
 def _replace_overflowed_primitive(

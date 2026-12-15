@@ -86,6 +86,9 @@ _MAX_THREADS = numba_config.NUMBA_NUM_THREADS
 _THREADS = get_num_threads()
 _NUMBA_CONFIG_LOCK = RLock()
 _WKB3_ERROR_TOLERANCE = 1.0e-5
+_PHASE_CURVATURE_TOLERANCE = 1.0e-5
+# Limit the terminal rotation error from phase quadrature to 0.1 mrad.
+_PRESENT_PHASE_LOG_ERROR_LIMIT = math.log(1.0e-4)
 _STATE_RESIDUAL_REL_TOLERANCE = 1.0e-2
 _STATE_RESIDUAL_PANEL_DEFECT = 5.0e-1
 _WKB3_MIN_SUBSTEPS = 64
@@ -1256,6 +1259,30 @@ def _retain_outer_background_snapshot(Nv, sigma, f_hor):
     return Nv, sigma, f_hor
 
 
+def _terminal_phase_stable(m, previous):
+    """Allow complete-result reuse only for a negligible terminal phase shift."""
+    current = m.Nv
+    shift = current[-1] - previous[-1]
+    if abs(shift) >= 1.0e-9 or not np.array_equal(current[:-1], previous[:-1]):
+        return False
+    # Both endpoints must be on the same smooth, present-day H² branch.
+    # 两个端点都必须落在现今的同一平滑背景分支。
+    d = m.derived_param
+    branch_width = min(math.log(gp.nu_today / 100.0), d['N_re'])
+    if min(current[-1], previous[-1]) <= d['N_inf'] - branch_width:
+        return False
+
+    from .exact_background import _log_H2_vec
+
+    log_h2 = _log_H2_vec(
+        np.array([previous[-1], current[-1]]), m, m.cosmo_param['DN_eff']
+    )
+    if not np.isfinite(log_h2).all():
+        return False
+    phi_shift = 0.5 * (shift - (log_h2[1] - log_h2[0]))
+    return bool(abs(phi_shift) <= math.sqrt(np.finfo(np.float64).eps))
+
+
 def _correct_kink_background(m):
     """Correct the nearest-grid-node convention for the internal kink split.
 
@@ -1457,6 +1484,29 @@ def prep_frequency_only(m, Nv, freqs):
     workspace = _fast_frequency_workspace(m, len(Nv), len(freqs))
     prep_frequency_kernel(m.f_hor, freqs, ln10, workspace["j0s"], workspace["z0s"], workspace["fp_minus"])
     return (m.sigma, m.f_hor, workspace["j0s"], workspace["z0s"], workspace["fp_minus"])
+
+
+@njit(cache=True)
+def _thermal_start_coordinates(freqs, f_hor, Nv):
+    """Interpolate the frozen initial surface on the descending horizon grid."""
+    result = np.empty(freqs.size, dtype=np.float64)
+    for mode in range(freqs.size):
+        target = freqs[mode] + 12.0 / ln10
+        lo, hi = 0, f_hor.size
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if f_hor[mid] > target:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo == 0:
+            result[mode] = Nv[0]
+        elif lo == f_hor.size:
+            result[mode] = Nv[-1]
+        else:
+            fraction = (target - f_hor[lo]) / (f_hor[lo - 1] - f_hor[lo])
+            result[mode] = Nv[lo] + fraction * (Nv[lo - 1] - Nv[lo])
+    return result
 
 
 def prep_fast(m, Nv, freqs, h, variable_grid=False, relative_scale=False):
@@ -1759,6 +1809,35 @@ def _phase_segment_with_midpoint(
         z_sub_mid = z_start + dz_half * (2.0 * s + 1.0) / n_sub
         xh, yh = scaled_step(xh, yh, z_sub_mid, h_sub)
     return xh, yh
+
+
+@njit(cache=True, inline="always")
+def _present_phase_transfer(x, y, angle, width, drift_slope):
+    """Rotate by the integrated phase and apply the integrated diagonal drift.
+
+    In normalized phase time the drift is approximated by
+    width + drift_slope * (1-2t), with integral exactly width. Integrate
+    its two rotating components analytically, then exponentiate their
+    symmetric traceless matrix.
+
+    中文：先在相位坐标中解析积分对角项，再恢复端点旋转。对角项的积分为原面板宽度。
+    """
+    cosine, sine = math.cos(angle), math.sin(angle)
+    if angle <= 0.001:
+        square = angle * angle
+        sinc = 1.0 + square * (-1.0 / 6.0 + square / 120.0)
+        sinc_derivative = angle * (-1.0 / 3.0 + square / 30.0)
+    else:
+        sinc = sine / angle
+        sinc_derivative = (cosine - sinc) / angle
+    real = cosine * width * sinc - sine * drift_slope * sinc_derivative
+    imag = sine * width * sinc + cosine * drift_slope * sinc_derivative
+    norm_squared = real * real + imag * imag
+    cosh = 1.0 + norm_squared * (0.5 + norm_squared / 24.0)
+    sinhc = 1.0 + norm_squared * (1.0 / 6.0 + norm_squared / 120.0)
+    a = (cosh - sinhc * real) * x + sinhc * imag * y
+    b = sinhc * imag * x + (cosh + sinhc * real) * y
+    return cosine * a - sine * b, sine * a + cosine * b
 
 
 @njit(cache=True, inline="always")
@@ -2404,6 +2483,9 @@ def solve_kernel(
     Phi_quarters=None,
     log_power_scale=None,
     log_base_signal_out=None,
+    present_phase=None,
+    terminal_log_scale=None,
+    geometric_freqs=None,
 ):
     """Integrate independent modes and write their coarse output rows.
 
@@ -2489,10 +2571,26 @@ def solve_kernel(
                     if Phi_quarters is not None:
                         z_end_exact = z0 + Phi_grid[k + 1] - Phi0
                         defect = z_end_exact - z_end
-                        if abs(defect) > 1.0e-5:
+                        if abs(defect) > _PHASE_CURVATURE_TOLERANCE:
                             z_quarter = z0 + Phi_quarters[0, k] - Phi0
                             z_three_quarter = z0 + Phi_quarters[1, k] - Phi0
-                            if abs(defect) > _STATE_RESIDUAL_PANEL_DEFECT:
+                            present_angle = -1.0
+                            drift_slope = 0.0
+                            if present_phase is not None:
+                                start, coefficients = present_phase
+                                if k >= start and coefficients[0, k - start] > 0.0:
+                                    slot = k - start
+                                    log_phase = (z0 + Phi_grid[nv - 1] - Phi0
+                                                 + math.log(coefficients[0, slot]))
+                                    log_error = log_phase + math.log(coefficients[2, slot])
+                                    if log_error <= _PRESENT_PHASE_LOG_ERROR_LIMIT:
+                                        present_angle = math.exp(log_phase)
+                                        drift_slope = coefficients[1, slot]
+                            if present_angle >= 0.0:
+                                xh, yh = _present_phase_transfer(
+                                    xh, yh, present_angle, h_step, drift_slope
+                                )
+                            elif abs(defect) > _STATE_RESIDUAL_PANEL_DEFECT:
                                 x_start, y_start = xh, yh
                                 xh, yh, residual_x, residual_y = (
                                     _phase_segment_quarters_with_residual(
@@ -2600,6 +2698,13 @@ def solve_kernel(
             tail_state[m, 1] = lyh
             tail_state[m, 2] = last_z
             tail_state[m, 3] = kend
+        if kend == nv - 1 and terminal_log_scale is not None:
+            factor = math.exp(terminal_log_scale[m])
+            Ogw[m, -1] *= factor
+            Oj[m, -1] *= factor
+            Opgw[m, -1] *= factor
+            if log_base_signal_out is not None:
+                log_base_signal_out[m] += terminal_log_scale[m]
         if kend < nv - 1:
             s2k = S2[kend]
             e_z = math.exp(-last_z)
@@ -2652,7 +2757,11 @@ def solve_kernel(
                 if log_power_scale is not None:
                     horizon = relative_background[1]
                     decay = (Nv[kend] - Nv[kk2]) - last_z
-                    log_q = z0 + (horizon[j0] - horizon[kk2]) * ln10
+                    log_q = (
+                        (geometric_freqs[m] - horizon[kk2]) * ln10
+                        if geometric_freqs is not None
+                        else z0 + (horizon[j0] - horizon[kk2]) * ln10
+                    )
                     log_coeff_decay = log_coeff + decay
                     log_power = log_power_scale[m]
                     if kk2 == nv - 1 and log_base_signal_out is not None:
@@ -2675,7 +2784,11 @@ def solve_kernel(
                 else:
                     horizon = relative_background[1]
                     decay = (Nv[kend] - Nv[kk2]) - last_z
-                    log_q = z0 + (horizon[j0] - horizon[kk2]) * ln10
+                    log_q = (
+                        (geometric_freqs[m] - horizon[kk2]) * ln10
+                        if geometric_freqs is not None
+                        else z0 + (horizon[j0] - horizon[kk2]) * ln10
+                    )
                     if coeff == 0.0:
                         oj = 0.0
                         op = 0.0
@@ -2750,6 +2863,10 @@ def _solve_kernel_mode_subset(solve_args, mode_indices, **kernel_kwargs):
         kwargs["z_tail_by_mode"] = np.asarray(kwargs["z_tail_by_mode"])[indices]
     if kwargs.get("log_power_scale") is not None:
         kwargs["log_power_scale"] = np.asarray(kwargs["log_power_scale"])[indices]
+    if kwargs.get("terminal_log_scale") is not None:
+        kwargs["terminal_log_scale"] = np.asarray(kwargs["terminal_log_scale"])[indices]
+    if kwargs.get("geometric_freqs") is not None:
+        kwargs["geometric_freqs"] = np.asarray(kwargs["geometric_freqs"])[indices]
     if full_log_base is not None:
         selected_log_base = np.asarray(full_log_base)[indices].copy()
         kwargs["log_base_signal_out"] = selected_log_base
@@ -3609,8 +3726,12 @@ def _SGWB_iter_fast_impl(
                             m, freq_res, allow_log_amplitude=True
                         )[0]
                     else:
+                        # Adaptive refinement starts from a resolution-scaled
+                        # seed so freq_res remains effective below the error target.
+                        seed_n = max(2, min(freq_grid_max_points, int(math.ceil(64 * freq_res))))
+                        seed_limit = max(seed_n, min(freq_grid_max_points, int(math.ceil(120 * freq_res))))
                         adaptive_grid = goal_oriented_freqs(
-                            m, freq_res, seed_n=64, max_points=120,
+                            m, freq_res, seed_n=seed_n, max_points=seed_limit,
                             eval_freqs=None,
                         )
                 m.f = np.sort(np.asarray(adaptive_grid, dtype=float))[::-1]
@@ -3663,18 +3784,20 @@ def _SGWB_iter_fast_impl(
                     m.f = np.unique(np.concatenate((np.asarray(m.f, dtype=float), ef)))[::-1]
             freqs_new = m.f.astype(np.float64)
             nv_new = len(m.Nv)
-            # Reuse grid-dependent quantities across bisection iterations when
-            # the frequency/e-fold grids remain within the 1e-9 elementwise
-            # threshold; this avoids rebuilding integration indices.
-            # 两个网格的最大逐元素差小于 1e-9 时复用网格相关数据，避免重建积分索引。
-            grid_same = (
+            layout_same = (
                 not first
                 and nv_new == nv
                 and len(freqs_new) == Nf
                 and np.max(np.abs(freqs_new - freqs)) < 1e-9
-                and np.max(np.abs(m.Nv - Nv)) < 1e-9
             )
-            if not grid_same:
+            # Even a tiny fraction of one step can appreciably change the
+            # phase in the steep present-day closure layer.
+            # 末端闭合层会放大绝对坐标位移。索引布局可复用，传播坐标需更新。
+            coordinates_same = layout_same and np.array_equal(m.Nv, Nv)
+            grid_same = coordinates_same or (
+                layout_same and outer_background_stable and _terminal_phase_stable(m, Nv)
+            )
+            if not layout_same:
                 Nf = len(freqs_new)
                 nv = nv_new
                 freqs = freqs_new
@@ -3747,6 +3870,9 @@ def _SGWB_iter_fast_impl(
                 build_Wmat(Ns, Xs, np.diff(Xs), Ws)
                 W_support_last = Ws[Ns - 1].copy()
                 Ogw = Oj = Opgw = None
+            elif not coordinates_same:
+                Nv = m.Nv.astype(np.float64)
+                ev_minus = np.exp(-Nv)
             first = False
             h_final = 0.0
             # WKB forms exp(N_h) and exp(-N); its absolute factors cease
@@ -3776,12 +3902,9 @@ def _SGWB_iter_fast_impl(
                 if h_final > 0.0:
                     h_arr = None
             elif kink_split:
-                # The interior kink stays in one fractional interval and the
-                # final N_inf anchor creates at most one short terminal step.
-                # Pass that width as a scalar so the uniform hot loop avoids a
-                # per-step array lookup. ``sigma_exact`` still selects the
-                # continuous-background primitive above.
-                # 内部 kink 由区间比例拆分；精确 N_inf 端点最多产生一个短尾步长，单独传标量以避免热循环数组读取。
+                # The interior kink uses a fractional split. Pass the short
+                # final step separately to keep the hot loop on scalar h.
+                # 内部再加热事件由区间比例拆分，末步单独传宽度。
                 Sv, f_hor, j0s, z0s, fp_minus = prep_frequency_only(m, Nv, freqs)
                 reuse_exact = (
                     exact_primitive is not None
@@ -3791,9 +3914,9 @@ def _SGWB_iter_fast_impl(
                     and exact_Nv.shape == Nv.shape
                     and exact_sigma.shape == m.sigma.shape
                     and exact_f_hor.shape == m.f_hor.shape
-                    and np.max(np.abs(Nv - exact_Nv)) <= 1.0e-12
                     and np.max(np.abs(m.sigma - exact_sigma)) <= _EXACT_PRIMITIVE_REUSE_TOL
                     and np.max(np.abs(m.f_hor - exact_f_hor)) <= _EXACT_PRIMITIVE_REUSE_TOL
+                    and (np.array_equal(Nv, exact_Nv) or _terminal_phase_stable(m, exact_Nv))
                 )
                 if reuse_exact:
                     Phi_grid, Phi_mid, S2, S2inv, kink_index, kink_fraction, phi_re = exact_primitive
@@ -3866,7 +3989,7 @@ def _SGWB_iter_fast_impl(
             if kink_split or transition_refine:
                 panel_curvature_defect = (
                     _has_panel_curvature_defect(
-                        Phi_grid, Phi_mid, kink_index, kink_fraction, 1.0e-5
+                        Phi_grid, Phi_mid, kink_index, kink_fraction, _PHASE_CURVATURE_TOLERANCE
                     )
                     if sigma_exact
                     else bool(getattr(m, "_fast_panel_curvature_defect", False))
@@ -3892,6 +4015,22 @@ def _SGWB_iter_fast_impl(
                         m._fast_background_failure = m.fast_failure_reason
                         m._fast_background_failure_detail = "Phi_quarters"
                         break
+            terminal_log_scale = None
+            if kink_split:
+                from .exact_background import (
+                    interpolate_thermal_closure,
+                    thermal_closure_correction,
+                )
+
+                closure = thermal_closure_correction(m, m.cosmo_param["DN_eff"])
+                if closure is not None:
+                    # Match the integrated z at the Fast start to the same
+                    # frozen initial condition used by the continuous model.
+                    start_n = _thermal_start_coordinates(freqs, f_hor, Nv)
+                    start_z = interpolate_thermal_closure(start_n, closure)
+                    z0s = z0s + interpolate_thermal_closure(Nv[j0s], closure) - start_z
+                    # Direct terminal moments use today's horizon normalization.
+                    terminal_log_scale = -2.0 * (closure[1][-1] - start_z)
             z_today_by_mode = z0s + Phi_grid[-1] - Phi_grid[j0s]
             phase_weight = None
             if log_amplitude_mode:
@@ -4131,6 +4270,16 @@ def _SGWB_iter_fast_impl(
                     else {"Phi_quarters": Phi_quarters}
                 )
                 kernel_kwargs = dict(quarter_kwargs)
+                if terminal_log_scale is not None:
+                    kernel_kwargs["terminal_log_scale"] = terminal_log_scale
+                if Phi_quarters is not None:
+                    from .exact_background import present_phase_coefficients
+
+                    present_phase = present_phase_coefficients(
+                        m, Nv, Phi_grid, Phi_mid, _PHASE_CURVATURE_TOLERANCE
+                    )
+                    if present_phase is not None:
+                        kernel_kwargs["present_phase"] = present_phase
                 if log_power_scale is not None:
                     kernel_kwargs["log_power_scale"] = log_power_scale
                     kernel_kwargs["log_base_signal_out"] = log_base_signal_out
@@ -4140,6 +4289,7 @@ def _SGWB_iter_fast_impl(
                             *solve_args,
                             z_tail_by_mode=tail_z_by_mode,
                             relative_background=(Phi_grid - Nv, f_hor),
+                            geometric_freqs=freqs,
                             **kernel_kwargs,
                         )
                     elif tail_z_by_mode is None:
@@ -4153,6 +4303,7 @@ def _SGWB_iter_fast_impl(
                 elif mode_indices_to_solve.size:
                     if relative_scale:
                         kernel_kwargs["relative_background"] = (Phi_grid - Nv, f_hor)
+                        kernel_kwargs["geometric_freqs"] = freqs
                     if tail_z_by_mode is not None:
                         kernel_kwargs["z_tail_by_mode"] = tail_z_by_mode
                     _solve_kernel_mode_subset(

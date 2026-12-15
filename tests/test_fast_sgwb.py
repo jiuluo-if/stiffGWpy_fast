@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 from numba import get_num_threads
+from scipy.integrate import quad, solve_ivp
 
 from stiffgwpy_fast import LCDM_SG
 from stiffgwpy_fast import exact_background as EB
@@ -280,7 +281,7 @@ def test_nonfinite_dn_gw_aborts_and_restores(monkeypatch, model):
                   Ogw, Oj, Opgw, h_arr=None, Sv=None, phase_max=0.0,
                   handoff_eps=None, kink_index=-1, kink_fraction=0.0,
                   phi_re=0.0, h_final=0.0, phase_weight=None,
-                   tail_state=None, z_tail_by_mode=None, Phi_quarters=None):
+                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None):
         Ogw[...] = np.nan
         Oj[...] = 0.0
         Opgw[...] = 0.0
@@ -329,6 +330,34 @@ def test_goal_path_reuses_stable_first_full_solve(monkeypatch):
     assert FS.SGWB_iter_fast(m, tol=1e-6, config=cfg) is m
     assert calls == [1]
     assert m.outer_full_reuse_used is True
+
+
+@pytest.mark.slow
+def test_goal_path_kernel_uses_current_grid_after_terminal_cutoff_moves(monkeypatch):
+    """A sub-tolerance N_inf shift must not leave the kernel on an old Nv."""
+    model = _make_model(Omega_bh2=1e6, T_re=1600.0, kappa10=0.007)
+    original = FS.solve_kernel
+    captured = []
+
+    def capture_grid(*args, **kwargs):
+        captured.append((np.asarray(args[0]).copy(), model.Nv.copy()))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(FS, 'solve_kernel', capture_grid)
+    config = FS.FastSolverConfig(
+        h=0.005, col_step=8, z_tail=5.0, phase_max=0.25,
+        freq_grid='goal', threads=1, kink_split=True,
+    )
+
+    assert FS.SGWB_iter_fast(
+        model, tol=1e-12, config=config, sigma_exact=False,
+        kink_split=True, freq_grid='goal',
+    ) is model
+    assert len(captured) >= 2
+    assert all(np.array_equal(kernel_nv, model_nv)
+               for kernel_nv, model_nv in captured)
+    terminal_coordinates = [model_nv[-1] for _, model_nv in captured]
+    assert any(0.0 < abs(shift) < 1.0e-9 for shift in np.diff(terminal_coordinates))
 
 
 def test_kink_path_uses_frequency_only_preparation(monkeypatch):
@@ -930,3 +959,95 @@ def test_eval_freqs_do_not_change_self_consistent_dn():
     assert with_eval.DN_gw[-1] == pytest.approx(base.DN_gw[-1], rel=1e-12, abs=1e-15)
     assert base.estimated_DN_quadrature_error > 0.0
     assert base.estimated_DN_quadrature_error_rel > 0.0
+
+
+def test_fast_terminal_propagation_uses_regular_grid(monkeypatch):
+    """Propagate the steep terminal layer through the ordinary Fast entry point."""
+    model = _make_model(cr=0, n_t=-0.3, Omega_bh2=3e6)
+    calls = []
+    original = FS.solve_kernel
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs.get('present_phase'))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(FS, 'solve_kernel', capture)
+    config = FS.FastSolverConfig(
+        h=0.005, col_step=8, z_tail=5.0, phase_max=0.25,
+        freq_grid='goal', threads=2, kink_split=True,
+    )
+
+    assert FS.SGWB_iter_fast(
+        model, tol=1e-6, config=config, kink_split=True, freq_grid='goal',
+    ) is model
+
+    assert any(phase is not None for phase in calls)
+    np.testing.assert_allclose(np.diff(model.Nv)[:-1], config.h, rtol=0.0, atol=2e-14)
+
+
+def test_present_phase_transfer_matches_continuous_tensor_equation():
+    model = _make_model(cr=0, Omega_bh2=1e8)
+    endpoint = model.derived_param['N_inf']
+    width = 0.005
+    nodes = np.array([endpoint - width, endpoint])
+    today = model.derived_param['h'] ** 2
+
+    def omega_ratio(distance):
+        h2 = EB.H2_vec(np.atleast_1d(endpoint - distance), model, 0.0)
+        return float(np.sqrt(today / (np.exp(distance) * h2[0])))
+
+    phi = np.log([omega_ratio(width), 1.0])
+    phi_mid = np.log([omega_ratio(0.5 * width)])
+    prepared = EB.present_phase_coefficients(model, nodes, phi, phi_mid, 1e-5)
+    assert prepared is not None
+    _, coefficients = prepared
+    phase, drift_slope, _ = coefficients[:, 0]
+    frequency = 1.0 / phase
+    initial = (0.6, 0.8)
+
+    def rhs(t, state):
+        omega = frequency * omega_ratio(width * (1.0 - t))
+        x, y = state
+        return width * np.array([-x - omega * y, omega * x + y])
+
+    reference = solve_ivp(rhs, (0.0, 1.0), initial, method='DOP853',
+                          rtol=1e-11, atol=1e-13)
+    assert reference.success
+    fast = FS._present_phase_transfer(*initial, 1.0, width, drift_slope)
+    assert np.linalg.norm(fast - reference.y[:, -1]) < 2e-5
+
+
+def test_thermal_start_coordinates_match_horizon_interpolation():
+    nodes = np.array([0.0, 0.2, 0.6, 1.0])
+    horizon = np.array([3.0, 2.0, 1.5, 0.0])
+    targets = np.array([-1.0, 0.0, 0.7, 1.5, 2.5, 3.0, 4.0])
+    frequencies = targets - 12.0 / FS.ln10
+    expected = np.interp(targets, horizon[::-1], nodes[::-1])
+    np.testing.assert_allclose(
+        FS._thermal_start_coordinates(frequencies, horizon, nodes), expected,
+        rtol=0.0, atol=1e-15,
+    )
+
+
+def test_thermal_closure_integrates_spline_identity_residual():
+    model = _make_model(cr=0, Omega_bh2=3e6)
+    upper = float(model.derived_param['N_re'])
+    nodes, widths, coefficients = EB._thermal_quadrature(min(upper, float(EB.gp.N_max)))
+    direct_widths, direct_coefficients = EB._thermal_coefficients(nodes)
+    np.testing.assert_array_equal(widths, direct_widths)
+    np.testing.assert_array_equal(coefficients, direct_coefficients)
+    closure = EB.thermal_closure_correction(model, 0.0)
+    assert closure is not None
+    coordinates, correction, _ = closure
+    endpoint = model.derived_param['N_inf']
+    index = len(coordinates) // 2
+    left, right = coordinates[index:index + 2]
+
+    def residual(n):
+        x = endpoint - n
+        mismatch = 3 * EB.gp.spl_rhop(x) - 4 * EB.gp.spl_rho(x) - EB.gp.spl_rho(x, 1)
+        h2 = EB.H2_vec(np.array([n]), model, 0.0)[0]
+        return float(0.5 * EB.gp.Omega_ph2 * np.exp(x) * mismatch / h2)
+
+    integral = quad(residual, left, right, epsabs=1e-14)[0]
+    assert correction[index + 1] - correction[index] == pytest.approx(integral, abs=2e-14)
