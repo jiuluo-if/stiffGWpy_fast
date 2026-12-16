@@ -692,6 +692,20 @@ def test_fast_zero_tensor_limit_returns_exact_zero_spectrum():
     assert representable_root.fast_failure_detail is None
 
 
+@pytest.mark.parametrize('tensor_ratio', [0., .01])
+def test_fast_zero_total_neff_boundary(tensor_ratio):
+    model = LCDM_SG(DN_eff=-float(gp.Neff0), r=tensor_ratio, cr=0., n_t=.5,
+                    T_re=20., DN_re=10., kappa10=.01)
+    with np.errstate(divide='raise', invalid='raise'):
+        assert FS.SGWB_iter_fast(model, tol=1e-6, physical_guard=True) is model
+    if tensor_ratio == 0.:
+        assert model.DN_gw[-1] == 0.
+        assert np.isneginf(model.log10OmegaGW).all()
+    else:
+        assert model.DN_gw[-1] > 0.
+        assert np.isfinite(model.log10OmegaGW).all()
+
+
 def test_lsoda_zero_tensor_limit_returns_exact_zero_spectrum(monkeypatch):
     """The original LSODA engine shares the exact free-tilt r=0 limit."""
     monkeypatch.setenv('SGWB_POOL_SIZE', '1')

@@ -4793,7 +4793,12 @@ def _SGWB_iter_fast_impl(
                             frequency_refinement_reuse_pending = True
                             continue
                 adaptive_done = True
-            if abs((gp.Neff0 + DN_eff_orig + DN_gw_new) / (gp.Neff0 + DN_eff_orig + DN_gw_list[-1]) - 1) < tol:
+            # Compare the map difference directly. The ratio is undefined at
+            # the valid zero-total-radiation, zero-tensor boundary.
+            total_previous = gp.Neff0 + DN_eff_orig + DN_gw_list[-1]
+            map_difference = abs(DN_gw_new - DN_gw_list[-1])
+            if (map_difference < tol * abs(total_previous)
+                    or (total_previous == 0.0 and map_difference == 0.0 and tol > 0.0)):
                 if assemble == 0:
                     # 首轮探测只填充计算 DN_gw 所需的末列；即使探测已收敛，
                     # 仍需再做一次完整求解，补齐 m.g2/m.w2 所需的中间列。
