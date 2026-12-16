@@ -1425,13 +1425,13 @@ def _closure_at(point, coordinates, correction, slope):
 
 
 @njit(cache=True)
-def _horizon_disagrees(n, f_hor, phi, closure):
+def _horizon_disagrees(n, f_hor, phi, closure, start=1):
     if closure is not None:
         coordinates, correction, slope = closure
         origin = _closure_at(n[0], coordinates, correction, slope)
     else:
         origin = 0.
-    for i in range(1, n.size):
+    for i in range(start, n.size):
         value = -ln10 * (f_hor[i] - f_hor[0])
         if closure is not None:
             value += _closure_at(n[i], coordinates, correction, slope) - origin
@@ -1465,7 +1465,19 @@ def horizon_phi_s2_split(m, Nv, DN_eff, sigma_nodes=None, *, relative_scale=Fals
     crossing = 0 < k < n.size and abs(n[k] - nr) >= 1e-10 and abs(n[k-1] - nr) >= 1e-10
     k = k - 1 if crossing else -1
     closure = thermal_closure_correction(m, DN_eff)
-    if not _horizon_disagrees(n, np.asarray(m.f_hor), node_result[0], closure):
+    f_hor = np.asarray(m.f_hor)
+    # Before reheating sigma=1 and both primitives equal (N-N0)/2.
+    # Bound accumulated binary64 roundoff before omitting that prefix from
+    # the consistency scan. Fall back to the full scan for extreme lengths.
+    pre_end = int(np.searchsorted(n, nr, side='left'))
+    start = 1
+    if pre_end > 1:
+        scale = max(1., abs(float(n[pre_end-1])), abs(float(n[0])),
+                    ln10*abs(float(f_hor[0])), ln10*abs(float(f_hor[pre_end-1])))
+        gamma = np.finfo(np.float64).eps * (16*pre_end + 64)
+        if gamma < .5 and gamma*scale/(1-gamma) < _HORIZON_PRIMITIVE_BUDGET:
+            start = pre_end
+    if not _horizon_disagrees(n, f_hor, node_result[0], closure, start):
         return node_result
     phi = -ln10 * (np.asarray(m.f_hor) - float(m.f_hor[0]))
     correction = interpolate_thermal_closure(n, closure) if closure is not None else None

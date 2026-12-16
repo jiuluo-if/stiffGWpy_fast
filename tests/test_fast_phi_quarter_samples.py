@@ -30,6 +30,24 @@ def test_horizon_identity_repairs_accumulated_background_error():
     np.testing.assert_allclose(repaired, identity[0], atol=1e-10, rtol=0.)
 
 
+def test_horizon_scan_skips_only_linear_reheating_prefix(monkeypatch):
+    model = LCDM_SG(cr=0., DN_re=120., T_re=20., kappa10=.01, r=.01, n_t=.5)
+    fast_sgwb.gen_fast(model, .005)
+    fast_sgwb._correct_kink_background(model)
+    scan = exact_background._horizon_disagrees
+    starts = []
+
+    def compare(n, f_hor, phi, closure, start=1):
+        starts.append(start)
+        result = scan(n, f_hor, phi, closure, start)
+        assert result == scan(n, f_hor, phi, closure, 1)
+        return result
+
+    monkeypatch.setattr(exact_background, '_horizon_disagrees', compare)
+    exact_background.horizon_phi_s2_split(model, model.Nv, 0., sigma_nodes=model.sigma)
+    assert starts and starts[0] > 1
+
+
 def test_smooth_sigma_hermite_integrates_quadratic_and_skips_kink():
     nodes = np.arange(9, dtype=np.float64) * 0.01
     sigma = 1.0 + 0.3 * nodes + 0.4 * nodes**2
