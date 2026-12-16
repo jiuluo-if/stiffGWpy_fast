@@ -33,6 +33,7 @@ _LOG_FLOAT_MIN_SUBNORMAL = math.log(float(np.nextafter(0.0, 1.0)))
 _PSI_MIN_FLOAT_RANGE = max(_LOG_FLOAT_MIN_SUBNORMAL, -2.0 * _LOG_FLOAT_MAX)
 _PSI_MAX_FLOAT_RANGE = min(_LOG_FLOAT_MAX, -2.0 * _LOG_FLOAT_MIN_SUBNORMAL)
 _H2_IDENTITY_PANEL_VARIATION_LIMIT = 5.0e-2
+_HORIZON_PRIMITIVE_BUDGET = 0.5 * 2.0e-4
 _H2_CLOSURE_REL_ROUNDOFF_LIMIT = math.sqrt(np.finfo(np.float64).eps)
 _LOG_FLOAT64_ROUNDOFF_MARGIN = -math.log(np.finfo(np.float64).eps)
 
@@ -1408,6 +1409,95 @@ def _fast_phi_s2_workspace(m, n):
         workspace['S2inv'] = np.empty(n, dtype=np.float64)
         m._fast_phi_s2_workspace = workspace
     return workspace
+
+
+@njit(cache=True, inline='always')
+def _closure_at(point, coordinates, correction, slope):
+    if point <= coordinates[0]:
+        return correction[0]
+    if point >= coordinates[-1]:
+        return correction[-1]
+    i = np.searchsorted(coordinates, point) - 1
+    width = coordinates[i+1] - coordinates[i]
+    t = (point - coordinates[i]) / width
+    return ((1+2*t)*(1-t)**2*correction[i] + t*(1-t)**2*width*slope[i]
+            + t*t*(3-2*t)*correction[i+1] + t*t*(t-1)*width*slope[i+1])
+
+
+@njit(cache=True)
+def _horizon_disagrees(n, f_hor, phi, closure):
+    if closure is not None:
+        coordinates, correction, slope = closure
+        origin = _closure_at(n[0], coordinates, correction, slope)
+    else:
+        origin = 0.
+    for i in range(1, n.size):
+        value = -ln10 * (f_hor[i] - f_hor[0])
+        if closure is not None:
+            value += _closure_at(n[i], coordinates, correction, slope) - origin
+        if abs(value - phi[i]) > _HORIZON_PRIMITIVE_BUDGET:
+            return True
+    return False
+
+
+def horizon_phi_s2_split(m, Nv, DN_eff, sigma_nodes=None, *, relative_scale=False):
+    """Reconstruct the primitive from the horizon frequency on the Fast grid.
+
+    ``Phi' = 1.5*sigma - 1`` and ``Phi = -ln(10)*Delta f_hor`` after
+    including the thermal spline closure correction. The grid and ``f_hor``
+    must come from the same Fast background, with the kink corrected first.
+    The midpoint uses endpoint derivatives of the primitive.
+
+    中文：由同一背景的视界频率重建原函数，并补入热表闭合修正。转折面板由传播核分段。
+    """
+    # Retain the inexpensive node primitive when it agrees with the identity
+    # within the allocated log-frequency budget. This is a background
+    # consistency screen, not a certified bound on the final spectrum.
+    previous_identity = getattr(m, '_fast_h2_identity_used', False)
+    m._fast_h2_identity_used = False
+    node_result = fast_phi_s2_split(m, Nv, DN_eff, sigma_nodes, relative_scale=relative_scale)
+    if m._fast_h2_identity_used:
+        return node_result
+    m._fast_h2_identity_used = previous_identity
+    n = np.asarray(Nv, dtype=np.float64)
+    nr = float(m.derived_param['N_inf'] - m.derived_param['N_re'])
+    k = int(np.searchsorted(n, nr))
+    crossing = 0 < k < n.size and abs(n[k] - nr) >= 1e-10 and abs(n[k-1] - nr) >= 1e-10
+    k = k - 1 if crossing else -1
+    closure = thermal_closure_correction(m, DN_eff)
+    if not _horizon_disagrees(n, np.asarray(m.f_hor), node_result[0], closure):
+        return node_result
+    phi = -ln10 * (np.asarray(m.f_hor) - float(m.f_hor[0]))
+    correction = interpolate_thermal_closure(n, closure) if closure is not None else None
+    if correction is not None:
+        phi += correction - correction[0]
+    phi_re = fraction = 0.
+    if crossing:
+        fraction = (nr - n[k]) / (n[k+1] - n[k])
+        phi_re = -math.log(10.) * (float(m.f_re) - float(m.f_hor[0]))
+        if correction is not None:
+            phi_re += float(interpolate_thermal_closure(nr, closure)) - correction[0]
+    sigma = np.asarray(m.sigma if sigma_nodes is None else sigma_nodes)
+    qleft = 1.5 * sigma[:-1] - 1.
+    qright = 1.5 * sigma[1:] - 1.
+    before = n[1:] <= nr
+    qleft[before] = .5
+    qright[before] = .5
+    mid = .5 * (phi[:-1] + phi[1:]) + np.diff(n) * (qleft - qright) / 8
+    if crossing:
+        mid[k] = .5 * (phi[k] + phi[k+1])
+    psi = 2 * phi - 2 * n - 2 * n[0]
+    s2, inv, rel, _ = _primitive_scales(psi, relative_scale)
+    # The quarter sampler recognizes these model-local buffers and samples
+    # only panels with a curvature defect.
+    workspace = _fast_phi_s2_workspace(m, n.size)
+    workspace['Phi_grid'][:] = phi
+    workspace['Phi_mid'][:] = mid
+    phi, mid = workspace['Phi_grid'], workspace['Phi_mid']
+    m._fast_relative_background_required = rel
+    m._fast_wkb_global_summary = None
+    m._fast_panel_curvature_defect = bool(np.any(abs(phi[1:] - 2*mid + phi[:-1]) > 1e-5))
+    return phi, mid, s2, inv, k, float(fraction), float(phi_re)
 
 
 def fast_phi_s2_split(m, Nv, DN_eff, sigma_nodes=None, *, relative_scale=False):

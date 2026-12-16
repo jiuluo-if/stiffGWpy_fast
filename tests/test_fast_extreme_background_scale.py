@@ -571,7 +571,7 @@ def test_auto_relative_primitive_scale_is_used_by_tensor_propagation(monkeypatch
     baseline_spectrum = baseline.log10OmegaGW.copy()
     baseline_root = float(baseline.DN_gw[-1])
 
-    original_primitive = exact_background.fast_phi_s2_split
+    original_primitive = exact_background.horizon_phi_s2_split
     original_kernel = fast_sgwb.solve_kernel
     relative_arguments = []
 
@@ -586,7 +586,7 @@ def test_auto_relative_primitive_scale_is_used_by_tensor_propagation(monkeypatch
         relative_arguments.append(relative is not None)
         return original_kernel(*args, **kwargs)
 
-    monkeypatch.setattr(exact_background, "fast_phi_s2_split", force_relative_primitive)
+    monkeypatch.setattr(exact_background, "horizon_phi_s2_split", force_relative_primitive)
     monkeypatch.setattr(fast_sgwb, "solve_kernel", capture_relative_kernel)
     scaled = LCDM_SG(**params)
     assert SGWB_iter_fast(

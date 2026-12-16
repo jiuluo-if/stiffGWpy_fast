@@ -2,12 +2,32 @@
 
 import numpy as np
 
-from stiffgwpy_fast import exact_background
+from stiffgwpy_fast import exact_background, fast_sgwb
 from stiffgwpy_fast.exact_background import (
     fast_phi_s2_quarters,
     fast_phi_s2_split,
 )
 from stiffgwpy_fast.stiff_SGWB import LCDM_SG
+
+
+def test_horizon_identity_repairs_accumulated_background_error():
+    """A sharp background transition must retain the continuous primitive."""
+    model = LCDM_SG(Omega_bh2=14., Omega_ch2=1.4, H0=82., DN_eff=0.,
+                    A_s=1.5e-12, r=.002, n_t=.8, cr=1., T_re=1e-6,
+                    DN_re=43., kappa10=.4)
+    fast_sgwb.gen_fast(model, .005)
+    fast_sgwb._correct_kink_background(model)
+    n = model.Nv
+    node = fast_phi_s2_split(model, n, 0., sigma_nodes=model.sigma, relative_scale=True)[0].copy()
+    repaired = exact_background.horizon_phi_s2_split(
+        model, n, 0., sigma_nodes=model.sigma, relative_scale=True
+    )[0].copy()
+    identity, _, _ = exact_background._h2_identity_primitives(
+        model, n, 0., (n[:-1] + n[1:]) / 2, relative_scale=True
+    )
+    assert identity is not None
+    assert np.max(np.abs(node - identity[0])) > 1e-4
+    np.testing.assert_allclose(repaired, identity[0], atol=1e-10, rtol=0.)
 
 
 def test_smooth_sigma_hermite_integrates_quadratic_and_skips_kink():

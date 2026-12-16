@@ -4160,9 +4160,9 @@ def _SGWB_iter_fast_impl(
                             m, Nv, m.cosmo_param["DN_eff"], sigma_nodes=m.sigma, relative_scale=relative_scale
                         )
                     else:
-                        from .exact_background import fast_phi_s2_split
+                        from .exact_background import horizon_phi_s2_split
 
-                        exact_primitive = fast_phi_s2_split(
+                        exact_primitive = horizon_phi_s2_split(
                             m, Nv, m.cosmo_param["DN_eff"], sigma_nodes=m.sigma, relative_scale=relative_scale
                         )
                     primitive_dn = float(m.cosmo_param["DN_eff"])
