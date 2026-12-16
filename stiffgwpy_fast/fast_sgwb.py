@@ -2626,6 +2626,7 @@ def solve_kernel(
     terminal_log_scale=None,
     geometric_freqs=None,
     superhorizon_layout=None,
+    coarse_offset=0,
 ):
     """Integrate independent modes and write their coarse output rows.
 
@@ -2667,24 +2668,24 @@ def solve_kernel(
                         log_gain + relative_background[0][k] - relative_background[0][j0]
                     )
                     assemble_main_log_scaled(
-                        Ogw, Oj, Opgw, m, slot, n_coarse - 1, S2[k], xh, yh, zz,
+                        Ogw, Oj, Opgw, m, slot - coarse_offset, n_coarse - 1 - coarse_offset, S2[k], xh, yh, zz,
                         state_log_scale, log_power_scale[m], log_base_signal_out,
                     )
                 else:
                     ax, ay = _mode_state(xh, yh, k, j0, log_gain, relative_background)
-                    assemble_main(Ogw, Oj, Opgw, m, slot, S2[k], ax, ay, zz, Pt)
+                    assemble_main(Ogw, Oj, Opgw, m, slot - coarse_offset, S2[k], ax, ay, zz, Pt)
         elif k == nv - 1:
             if log_power_scale is not None:
                 state_log_scale = (
                     log_gain + relative_background[0][k] - relative_background[0][j0]
                 )
                 assemble_main_log_scaled(
-                    Ogw, Oj, Opgw, m, n_coarse - 1, n_coarse - 1, S2[k],
+                    Ogw, Oj, Opgw, m, n_coarse - 1 - coarse_offset, n_coarse - 1 - coarse_offset, S2[k],
                     xh, yh, zz, state_log_scale, log_power_scale[m], log_base_signal_out,
                 )
             else:
                 ax, ay = _mode_state(xh, yh, k, j0, log_gain, relative_background)
-                assemble_main(Ogw, Oj, Opgw, m, n_coarse - 1, S2[k], ax, ay, zz, Pt)
+                assemble_main(Ogw, Oj, Opgw, m, n_coarse - 1 - coarse_offset, S2[k], ax, ay, zz, Pt)
         if zz < mode_z_tail:
             while k < nv - 1 and zz < mode_z_tail:
                 if h_arr is not None:
@@ -2743,7 +2744,7 @@ def solve_kernel(
                                             - relative_background[0][j0]
                                         )
                                         assemble_main_log_scaled(
-                                            Ogw, Oj, Opgw, m, slot, n_coarse - 1, S2[index],
+                                            Ogw, Oj, Opgw, m, slot - coarse_offset, n_coarse - 1 - coarse_offset, S2[index],
                                             rx, ry, zz_out, state_log_scale,
                                             log_power_scale[m], log_base_signal_out,
                                         )
@@ -2751,7 +2752,7 @@ def solve_kernel(
                                         ax, ay = _mode_state(
                                             rx, ry, index, j0, log_gain, relative_background
                                         )
-                                        assemble_main(Ogw, Oj, Opgw, m, slot, S2[index], ax, ay, zz_out, Pt)
+                                        assemble_main(Ogw, Oj, Opgw, m, slot - coarse_offset, S2[index], ax, ay, zz_out, Pt)
                             xh, yh = gains[-1] * vn[-1], gains[-1] * tn[-1]
                             jump = target
                             next_assembly_k = target + col_step
@@ -2864,7 +2865,7 @@ def solve_kernel(
                                 - relative_background[0][j0]
                             )
                             assemble_main_log_scaled(
-                                Ogw, Oj, Opgw, m, slot, n_coarse - 1, S2[k],
+                                Ogw, Oj, Opgw, m, slot - coarse_offset, n_coarse - 1 - coarse_offset, S2[k],
                                 xh, yh, zz, state_log_scale, log_power_scale[m],
                                 log_base_signal_out,
                             )
@@ -2872,7 +2873,7 @@ def solve_kernel(
                             ax, ay = _mode_state(
                                 xh, yh, k, j0, log_gain, relative_background
                             )
-                            assemble_main(Ogw, Oj, Opgw, m, slot, S2[k], ax, ay, zz, Pt)
+                            assemble_main(Ogw, Oj, Opgw, m, slot - coarse_offset, S2[k], ax, ay, zz, Pt)
                     next_assembly_k += col_step
                 elif k == nv - 1:
                     if log_power_scale is not None:
@@ -2881,7 +2882,7 @@ def solve_kernel(
                             - relative_background[0][j0]
                         )
                         assemble_main_log_scaled(
-                            Ogw, Oj, Opgw, m, n_coarse - 1, n_coarse - 1,
+                            Ogw, Oj, Opgw, m, n_coarse - 1 - coarse_offset, n_coarse - 1 - coarse_offset,
                             S2[k], xh, yh, zz, state_log_scale,
                             log_power_scale[m], log_base_signal_out,
                         )
@@ -2889,7 +2890,7 @@ def solve_kernel(
                         ax, ay = _mode_state(
                             xh, yh, k, j0, log_gain, relative_background
                         )
-                        assemble_main(Ogw, Oj, Opgw, m, n_coarse - 1, S2[k], ax, ay, zz, Pt)
+                        assemble_main(Ogw, Oj, Opgw, m, n_coarse - 1 - coarse_offset, S2[k], ax, ay, zz, Pt)
                 if zz < mode_z_tail:
                     lxh = xh
                     lyh = yh
@@ -2993,11 +2994,11 @@ def solve_kernel(
                         2.0 * (log_coeff_decay + log_q)
                         + log_power - math.log(36.0), 1.0
                     )
-                    Oj[m, slot] = oj
-                    Opgw[m, slot] = op
-                    Ogw[m, slot] = 3.0 * op + oj
+                    Oj[m, slot - coarse_offset] = oj
+                    Opgw[m, slot - coarse_offset] = op
+                    Ogw[m, slot - coarse_offset] = 3.0 * op + oj
                 elif relative_background is None:
-                    assemble_tail(Ogw, Oj, Opgw, m, slot, kk2, coeff, eNz, fp_i, Pt, ev_minus, fp_minus)
+                    assemble_tail(Ogw, Oj, Opgw, m, slot - coarse_offset, kk2, coeff, eNz, fp_i, Pt, ev_minus, fp_minus)
                 else:
                     horizon = relative_background[1]
                     decay = (Nv[kend] - Nv[kk2]) - last_z
@@ -3030,9 +3031,9 @@ def solve_kernel(
                             op = _log_square_times_power_numba(
                                 log_xf, Pt, 36.0
                             )
-                    Oj[m, slot] = oj
-                    Opgw[m, slot] = op
-                    Ogw[m, slot] = 3.0 * op + oj
+                    Oj[m, slot - coarse_offset] = oj
+                    Opgw[m, slot - coarse_offset] = op
+                    Ogw[m, slot - coarse_offset] = 3.0 * op + oj
 
 
 def _solve_kernel_mode_subset(solve_args, mode_indices, **kernel_kwargs):
@@ -3557,10 +3558,10 @@ def estimate_frequency_quadrature_local(
 
 
 @njit(parallel=True, cache=True)
-def int_SGWB_W(Nf, n_coarse, j_hi, Wmat, Ogw, Oj, Opgw, g2c, w2c, ln10v):
+def int_SGWB_W(Nf, n_coarse, j_hi, Wmat, Ogw, Oj, Opgw, g2c, w2c, ln10v, coarse_offset=0):
     for c in prange(n_coarse):
         jh = j_hi[c]
-        if jh < 0:
+        if jh < 0 or c < coarse_offset:
             g2c[c] = 0.0
             w2c[c] = 0.0
             continue
@@ -3568,8 +3569,8 @@ def int_SGWB_W(Nf, n_coarse, j_hi, Wmat, Ogw, Oj, Opgw, g2c, w2c, ln10v):
         acc_w = 0.0
         for p in range(Nf):
             jj = Nf - 1 - p
-            acc_g += Wmat[jh, p] * (Ogw[jj, c] - Oj[jj, c])
-            acc_w += Wmat[jh, p] * Opgw[jj, c]
+            acc_g += Wmat[jh, p] * (Ogw[jj, c - coarse_offset] - Oj[jj, c - coarse_offset])
+            acc_w += Wmat[jh, p] * Opgw[jj, c - coarse_offset]
         g2c[c] = acc_g * ln10v
         w2c[c] = acc_w * ln10v
 
@@ -3841,6 +3842,7 @@ def _SGWB_iter_fast_impl(
     integration_freqs = integration_indices = W_support_last = None
     pchip_breakdown = None
     Ogw = Oj = Opgw = None
+    buffer_offset = 0
     tail_state = None
     adaptive_grid = None
     adaptive_done = freq_grid != "adaptive"
@@ -4379,20 +4381,22 @@ def _SGWB_iter_fast_impl(
                     )
                 )
             )
+            desired_offset = int(np.min(j0s)) // col_step
             _fresh_buffers = False
-            if Ogw is None or Ogw.shape[0] != Nf or Ogw.shape[1] != n_coarse:
-                # Zero-fill, not np.empty: solve_kernel starts each channel at
-                # j0 = horizon-crossing + 3 decades, so the early columns
-                # (N < N_j0) are never written.  Those cells are read by
-                # int_SGWB_W and physically equal 0 (modes still far outside
-                # the horizon); np.empty made the result depend on stale
-                # heap contents and could occasionally leak NaN into g2/w2.
-                # solve_kernel 从每个频点越过地平线三数量级后的 j0 列开始写入，
-                # 更早的列不会被赋值，但后续 int_SGWB_W 会读取这些列，因此必须
-                # 清零。模仍在地平线外时这些贡献物理上为零；np.empty 可能把旧内存带入 g2/w2。
-                Ogw = np.zeros((Nf, n_coarse))
-                Oj = np.zeros((Nf, n_coarse))
-                Opgw = np.zeros((Nf, n_coarse))
+            if (Ogw is None or Ogw.shape[0] != Nf or Ogw.shape[1] != n_coarse - buffer_offset
+                    or desired_offset < buffer_offset):
+                # Columns before the earliest mode start are identically zero.
+                # 最早模态起点之前的列恒为零，其余列仍需清零。
+                # Adaptive refinement can move the earliest start. Cached rows
+                # retain their own offset and can be copied into the wider buffer.
+                # 自适应加点可能前移起点，缓存行按各自偏移复制。
+                if reuse_cached_modes:
+                    buffer_offset = min(desired_offset, frequency_solution_cache["coarse_offset"])
+                else:
+                    buffer_offset = desired_offset
+                Ogw = np.zeros((Nf, n_coarse - buffer_offset))
+                Oj = np.zeros((Nf, n_coarse - buffer_offset))
+                Opgw = np.zeros((Nf, n_coarse - buffer_offset))
                 handoff_eps = np.full(Nf, -1.0)
                 _fresh_buffers = True
             if reuse_cached_modes:
@@ -4417,9 +4421,14 @@ def _SGWB_iter_fast_impl(
                     old_indices_valid
                     and tail_z_matches
                 ):
-                    Ogw[old_indices] = frequency_solution_cache["Ogw"]
-                    Oj[old_indices] = frequency_solution_cache["Oj"]
-                    Opgw[old_indices] = frequency_solution_cache["Opgw"]
+                    cache_column = frequency_solution_cache["coarse_offset"] - buffer_offset
+                    if cache_column > 0:
+                        Ogw[old_indices, :cache_column] = 0.0
+                        Oj[old_indices, :cache_column] = 0.0
+                        Opgw[old_indices, :cache_column] = 0.0
+                    Ogw[old_indices, cache_column:] = frequency_solution_cache["Ogw"]
+                    Oj[old_indices, cache_column:] = frequency_solution_cache["Oj"]
+                    Opgw[old_indices, cache_column:] = frequency_solution_cache["Opgw"]
                     if handoff_eps is not None:
                         handoff_eps[old_indices] = frequency_solution_cache["handoff_eps"]
                     if tail_state is not None:
@@ -4484,7 +4493,7 @@ def _SGWB_iter_fast_impl(
             # 只有背景与频率/时间网格都稳定时才可复用传播缓冲；网格变化会清空缓冲。
             # Recompute propagation when grid-dependent buffers were rebuilt.
             if (
-                log_amplitude_mode
+                log_amplitude_mode or _fresh_buffers
                 or not (outer_background_stable and grid_same and _iter > 0)
             ):
                 # 刚由 np.zeros 分配的全零缓冲无需再次清零。
@@ -4501,6 +4510,7 @@ def _SGWB_iter_fast_impl(
                     else {"Phi_quarters": Phi_quarters}
                 )
                 kernel_kwargs = dict(quarter_kwargs)
+                kernel_kwargs["coarse_offset"] = buffer_offset
                 if h_arr is None and kink_index >= 0 and kink_split:
                     layout = _superhorizon_collocation_layout(float(h), int(col_step))
                     if layout is not None:
@@ -4553,6 +4563,7 @@ def _SGWB_iter_fast_impl(
                         "DN_eff": float(m.cosmo_param["DN_eff"]),
                         "assemble": assemble,
                         "n_coarse": n_coarse,
+                        "coarse_offset": buffer_offset,
                         "h": h,
                         "z_tail": z_tail,
                         "phase_max": phase_max,
@@ -4834,7 +4845,7 @@ def _SGWB_iter_fast_impl(
     j_hi = np.searchsorted(j0s, idx_out, side="right") - 1
     g2c = np.zeros(n_coarse)
     w2c = np.zeros(n_coarse)
-    int_SGWB_W(Nf, n_coarse, j_hi.astype(np.int64), Wmat, Ogw, Oj, Opgw, g2c, w2c, ln10)
+    int_SGWB_W(Nf, n_coarse, j_hi.astype(np.int64), Wmat, Ogw, Oj, Opgw, g2c, w2c, ln10, buffer_offset)
     if frequency_quadrature == "simpson":
         g2c[-1] = np.dot(W_support_last, (Ogw[integration_indices, -1] - Oj[integration_indices, -1])[::-1]) * ln10
     elif pchip_breakdown is not None:

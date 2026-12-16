@@ -321,7 +321,7 @@ def test_nonfinite_dn_gw_aborts_and_restores(monkeypatch, model):
                   Ogw, Oj, Opgw, h_arr=None, Sv=None, phase_max=0.0,
                   handoff_eps=None, kink_index=-1, kink_fraction=0.0,
                   phi_re=0.0, h_final=0.0, phase_weight=None,
-                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None):
+                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None, coarse_offset=0):
         Ogw[...] = np.nan
         Oj[...] = 0.0
         Opgw[...] = 0.0
@@ -466,7 +466,7 @@ def test_per_call_thread_config_is_restored_on_failure(monkeypatch, model):
                   Ogw, Oj, Opgw, h_arr=None, Sv=None, phase_max=0.0,
                   handoff_eps=None, kink_index=-1, kink_fraction=0.0,
                   phi_re=0.0, h_final=0.0, phase_weight=None,
-                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None):
+                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None, coarse_offset=0):
         Ogw[...] = np.nan
         Oj[...] = 0.0
         Opgw[...] = 0.0
@@ -486,7 +486,7 @@ def test_max_iterations_abort_and_restore(monkeypatch, model):
                    Ogw, Oj, Opgw, h_arr=None, Sv=None, phase_max=0.0,
                    handoff_eps=None, kink_index=-1, kink_fraction=0.0,
                    phi_re=0.0, h_final=0.0, phase_weight=None,
-                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None):
+                  tail_state=None, z_tail_by_mode=None, Phi_quarters=None, coarse_offset=0):
         # Produce a random DN_gw_new in (0.05, 4.9) that never converges.
         # 生成 (0.05, 4.9) 内的随机 DN_gw_new，保证迭代不收敛。
         Omega_nu = FS.gp.Omega_nh2 / model.derived_param['h'] ** 2
@@ -1104,3 +1104,20 @@ def test_thermal_closure_integrates_spline_identity_residual():
 
     integral = quad(residual, left, right, epsabs=1e-14)[0]
     assert correction[index + 1] - correction[index] == pytest.approx(integral, abs=2e-14)
+
+
+def test_compact_history_integral_matches_full_columns():
+    from stiffgwpy_fast.fast_sgwb import int_SGWB_W
+
+    rng = np.random.default_rng(20261216)
+    nf, nc, offset = 4, 9, 3
+    weights = rng.normal(size=(nf, nf))
+    starts = np.array([-1, -1, -1, 0, 0, 1, 2, 3, 3], dtype=np.int64)
+    compact = [rng.normal(size=(nf, nc-offset)) for _ in range(3)]
+    full = [np.pad(a, ((0, 0), (offset, 0))) for a in compact]
+    expected = [np.empty(nc), np.empty(nc)]
+    actual = [np.empty(nc), np.empty(nc)]
+    int_SGWB_W(nf, nc, starts, weights, *full, *expected, np.log(10.0))
+    int_SGWB_W(nf, nc, starts, weights, *compact, *actual, np.log(10.0), offset)
+    for left, right in zip(expected, actual):
+        np.testing.assert_array_equal(left, right)
