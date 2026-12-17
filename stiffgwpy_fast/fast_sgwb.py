@@ -2586,6 +2586,30 @@ def _superhorizon_collocation(x, y, phi, mid, start, z0, layout, iterations):
     return t, v
 
 
+@njit(cache=True)
+def _superhorizon_interpolation_safe(phi, mid, start, steps, width, phase_bound):
+    """Screen the block against an affine exponential interpolation bound.
+
+    中文：以弦线指数余项及分段二次偏差筛查长块频率插值。
+    """
+    budget = 1.0e-7 * math.exp(-2.0 * width)
+    if 4.0 * phase_bound <= budget:
+        return True
+    first = phi[start]
+    change = phi[start + steps] - first
+    deviation = 0.0
+    for k in range(steps):
+        a = phi[start + k] - (first + change * (k / steps))
+        b = phi[start + k + 1] - (first + change * ((k + 1) / steps))
+        c = mid[start + k] - (first + change * ((k + 0.5) / steps))
+        deviation = max(deviation, max(abs(a), abs(b)) + abs(c - 0.5 * (a + b)))
+    if deviation > 50.0 or abs(change) >= 50.0:
+        return False
+    # Twenty Lobatto nodes give a nodal-product bound of 2**(-38).
+    remainder = abs(change)**20 * 2.0**(-38) / 2.43290200817664e18
+    return phase_bound * (4.0 * math.expm1(deviation) + remainder) <= budget
+
+
 @njit(parallel=True, cache=True)
 def solve_kernel(
     Nv,
@@ -2627,6 +2651,7 @@ def solve_kernel(
     geometric_freqs=None,
     superhorizon_layout=None,
     coarse_offset=0,
+    protect_collocation=True,
 ):
     """Integrate independent modes and write their coarse output rows.
 
@@ -2658,6 +2683,7 @@ def solve_kernel(
         lyh = yh
         last_gain = log_gain
         last_z = zz
+        collocation_rejected_until = -1
         if k % col_step == 0:
             if assemble:
                 slot = k // col_step
@@ -2701,6 +2727,7 @@ def solve_kernel(
                 jump = k + 1
                 if (
                     superhorizon_layout is not None
+                    and (not protect_collocation or k >= collocation_rejected_until)
                     and kink_index >= 0 and k > kink_index
                     and k % col_step == 0
                 ):
@@ -2722,6 +2749,11 @@ def solve_kernel(
                             upper = max(upper, bound)
                         if z0 + upper - Phi0 <= min(log_limit, mode_z_tail):
                             phase_bound = block_width * math.exp(z0 + upper - Phi0)
+                            if protect_collocation and not _superhorizon_interpolation_safe(
+                                Phi_grid, Phi_mid, k, block_steps, block_width, phase_bound
+                            ):
+                                collocation_rejected_until = target
+                                continue
                             iterations = 6 if phase_bound <= 0.5 else 10 if phase_bound <= 2.0 else 15
                             tn, vn = _superhorizon_collocation(
                                 xh, yh, Phi_grid, Phi_mid, k, z_node, superhorizon_layout,
@@ -4515,6 +4547,14 @@ def _SGWB_iter_fast_impl(
                     layout = _superhorizon_collocation_layout(float(h), int(col_step))
                     if layout is not None:
                         kernel_kwargs["superhorizon_layout"] = layout
+                        summary = getattr(m, "_fast_wkb_global_summary", None)
+                        max_rate = (
+                            summary[2] if summary is not None
+                            else float(np.max(np.abs(1.5 * m.sigma - 1.0)))
+                        )
+                        # The damping rate is 2 in the normalized system.
+                        # 中文：背景变化超过阻尼尺度时检查长块插值。
+                        kernel_kwargs["protect_collocation"] = max_rate > 2.0 + 1e-12
                 if terminal_log_scale is not None:
                     kernel_kwargs["terminal_log_scale"] = terminal_log_scale
                 if Phi_quarters is not None:

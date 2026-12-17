@@ -55,6 +55,17 @@ def test_superhorizon_collocation_outputs_match_continuous_system(z0, slope, cur
     assert nodes[0] == 0. and nodes[-1] == 1.
 
 
+def test_superhorizon_interpolation_bound_detects_curvature():
+    grid = np.linspace(0., 4., 801)
+    middle = (grid[:-1] + grid[1:]) / 2
+    affine, affine_mid = .5 * grid, .5 * middle
+    assert FS._superhorizon_interpolation_safe(affine, affine_mid, 0, 800, 4., .1)
+    curved = affine + .02 * grid * (4. - grid)
+    curved_mid = affine_mid + .02 * middle * (4. - middle)
+    assert not FS._superhorizon_interpolation_safe(curved, curved_mid, 0, 800, 4., .1)
+    assert FS._superhorizon_interpolation_safe(curved, curved_mid, 0, 800, 4., 1e-15)
+
+
 def test_set_col_step_validates():
     FS.set_col_step(4)
     for bad in (0, 9, -1, 'x'):
